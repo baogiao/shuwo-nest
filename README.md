@@ -23,7 +23,7 @@
 | 今日进展 | 每天按每人选的领域生成速递：论文（arXiv + OpenAlex）/ 公众号媒体 / 科技资讯；支持领域筛选、关键词、分享到群、自定义 RSS 源、Webhook |
 | 多人同步（Matrix） | 各人用自己的 Matrix 账号登录后，自动创建或选择已有房间，拉哥们进房；群聊消息、周五夜、照片、表情包、功能意见同步；消息先落本地，离线也能看 |
 | 云端推送更新 | 管理员装新版后在「我的 → 云端推送」把更新助手拉进同步房间；发版时更新助手往房间发 `com.shuwo.update` 事件，App 校验发送者和 APK SHA-256 后下载安装 |
-| 我的 | 资料、领域多选、关键词、每日推送时间、表情库管理、Matrix 账号与同步房间、云端推送、B 站账号 |
+| 我的 | 资料、领域多选、关键词、每日推送时间、表情库管理、Matrix 账号与同步房间、小米推送离线通知、云端推送、B 站账号 |
 
 界面：深色「鼠窝绿」主题，手机底部 tab、桌面侧边栏，同一套响应式代码。
 
@@ -46,6 +46,20 @@
 | 聊天 | 今日进展 | 视频墙 |
 | --- | --- | --- |
 | ![](screenshots/08-chat-desktop.png) | ![](screenshots/09-digest-desktop.png) | ![](screenshots/10-video-desktop.png) |
+
+### 小米推送（MiPush）离线通知
+
+Android 端已内置小米推送 SDK（`android/libs/MiPush_SDK_Client_6_0_1-C.jar`）。小米手机划掉 App 后，群聊消息走小米系统级推送通道：发送方本机服务端在发消息时调用小米推送 REST API，按成员别名（`gby` / `pxj` / `mxc`）推给其他成员；点通知打开 App 并直接进入群聊。
+
+开启步骤（需要一个小米开放平台开发者账号，公开仓库里不包含任何密钥）：
+
+1. 登录 [小米开放平台](https://dev.mi.com/) 完成开发者实名，创建应用「鼠窝 Nest」，包名填 `com.shuwo.nest`（应用签名如需填写：MD5 `0C094E6288A6EC8240AA81FB9684871A`，SHA1 `8276361D9CC93050BC42EAB9D8BEC6230D1D6BB2`）。
+2. 在应用服务里启用「推送服务」，拿到 **AppID、AppKey、AppSecret**。
+3. 在小米推送运营平台（`admin.xmpush.xiaomi.com`）→「消息分类管理」申请**私信消息 Channel**（场景选即时通讯/群聊），建议再建一个模板，例如标题 `群聊新消息`，内容 `{$keywords1$}：{$keywords2$}`，拿到 **Channel ID、模板 ID**。不配 Channel/模板会走默认通道，小米限制每台设备每天仅 1 条，不够群聊用。
+4. 每台小米手机打开鼠窝 →「我的」→「小米推送」，填 AppID / AppKey / AppSecret，Channel ID 和模板 ID（模板参数默认 `{"keywords1":"{sender}","keywords2":"{message}"}`，模板变量名不同就按实际改），点「保存并注册」。
+5. 手机设置里允许鼠窝 Nest 通知、自启动；点「发送测试推送」，退到桌面或锁屏应收到通知。
+
+说明：AppSecret 只保存在各台手机本地的 SQLite 配置里，接口不回传 Secret；但它会由发送方手机直接调用小米推送 API，适合本小圈子使用。若不想让任何客户端持有 AppSecret，需要另加一台常驻中继服务。
 
 ---
 
@@ -163,23 +177,23 @@ docker compose up -d --build
 
 ```bash
 # 1. 改 public/app.js 顶部版本号
-#    APP_VERSION = '3.3.7'
+#    APP_VERSION = '3.3.8'
 #    APP_VERSION_CODE = 24   ← 必须比线上大
 # 2. 提交并打 tag
-git commit -am "Release v3.3.7"
-git tag v3.3.7
+git commit -am "Release v3.3.8"
+git tag v3.3.8
 git push origin main v3.3.7
 ```
 
-之后 Actions 自动：`Release Android APK` → GitHub Release 附带 `Nest-v3.3.7.apk` 与 `latest.json` → `ota-publish`（若配了凭据）把 `latest.json` 发到同步房间。用户在 App 里打开「我的」看到「发现新版本」即可下载安装。
+之后 Actions 自动：`Release Android APK` → GitHub Release 附带 `Nest-v3.3.8.apk` 与 `latest.json` → `ota-publish`（若配了凭据）把 `latest.json` 发到同步房间。用户在 App 里打开「我的」看到「发现新版本」即可下载安装。
 
-手动补推 / 重推：Actions → `Publish OTA update (manual)` → Run workflow，填已发布的 tag（如 `v3.3.7`）。
+手动补推 / 重推：Actions → `Publish OTA update (manual)` → Run workflow，填已发布的 tag（如 `v3.3.8`）。
 
 本地手动生成清单：
 
 ```bash
-node scripts/make-update-manifest.mjs --apk dist/Nest-v3.3.7.apk \
-  --apk-url https://github.com/<owner>/<repo>/releases/download/v3.3.7/Nest-v3.3.7.apk \
+node scripts/make-update-manifest.mjs --apk dist/Nest-v3.3.8.apk \
+  --apk-url https://github.com/<owner>/<repo>/releases/download/v3.3.7/Nest-v3.3.8.apk \
   --changelog "更新说明" --out latest.json
 ```
 

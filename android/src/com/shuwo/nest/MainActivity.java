@@ -54,6 +54,7 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(Color.parseColor("#0c1310"));
         getWindow().setNavigationBarColor(Color.parseColor("#0c1310"));
         setUiActive(true);
+        NestPush.ensureRegistered(getApplicationContext());
         handleIntent(getIntent());
 
         rootView = new FrameLayout(this);
@@ -84,6 +85,7 @@ public class MainActivity extends Activity {
         configureWebView();
         updateHelper = new UpdateHelper(this);
         webView.addJavascriptInterface(new UpdateBridge(), "NestUpdate");
+        webView.addJavascriptInterface(new PushBridge(), "NestPush");
         startServerAndLoad();
     }
 
@@ -538,6 +540,31 @@ public class MainActivity extends Activity {
             if (MainActivity.this.updateHelper != null) {
                 MainActivity.this.updateHelper.downloadAndInstall(apkUrl, sha256, versionName, versionCode);
             }
+        }
+    }
+
+    private class PushBridge {
+        private PushBridge() {
+        }
+
+        @JavascriptInterface
+        public void configure(String appId, String appKey, String alias) {
+            NestPush.configure(MainActivity.this, appId, appKey, alias);
+        }
+
+        @JavascriptInterface
+        public void setAlias(String alias) {
+            NestPush.setAlias(MainActivity.this, alias);
+        }
+
+        @JavascriptInterface
+        public void disable() {
+            NestPush.disable(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public String getStatus() {
+            return NestPush.statusJson(MainActivity.this);
         }
     }
 }

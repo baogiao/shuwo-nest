@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import http from 'node:http';
 import WebSocket from 'ws';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,9 +42,33 @@ async function req(method, p, { token, body } = {}) {
   return { status: res.status, data };
 }
 
+const MOCK_PUSH_PORT = PORT + 1;
+const pushes = [];
+const pushMock = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (chunk) => (body += chunk));
+  req.on('end', () => {
+    pushes.push({
+      url: req.url,
+      auth: req.headers.authorization || '',
+      type: req.headers['content-type'] || '',
+      form: Object.fromEntries(new URLSearchParams(body))
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ result: 'ok', code: 0, data: { id: 'mock-msg-1' } }));
+  });
+});
+await new Promise((resolve) => pushMock.listen(MOCK_PUSH_PORT, '127.0.0.1', resolve));
+
 const server = spawn(process.execPath, ['server/index.js'], {
   cwd: ROOT,
-  env: { ...process.env, PORT: String(PORT), NEST_DATA_DIR: DATA_DIR, NEST_NO_AUTO_FETCH: '1' },
+  env: {
+    ...process.env,
+    PORT: String(PORT),
+    NEST_DATA_DIR: DATA_DIR,
+    NEST_NO_AUTO_FETCH: '1',
+    NEST_MIPUSH_API_URL: `http://127.0.0.1:${MOCK_PUSH_PORT}/v3/message/alias`
+  },
   stdio: ['ignore', 'pipe', 'pipe']
 });
 let logs = '';
@@ -175,13 +200,57 @@ try {
   const fbList = await req('GET', '/feedback', { token: token2 });
   ok(fbList.status === 200 && fbList.data.count === 2 && fbList.data.items.length === 2 && fbList.data.items[0].text === '群聊消息支持引用回复', '功能意见大家互相可见且按最新排序');
 
+  // 小米推送：配置校验、发送触发、模板参数、测试推送
+  const pushInit = await req('GET', '/push/status', { token });
+  ok(pushInit.status === 200 && pushInit.data.configured === false, '小米推送默认未配置');
+  const pushBad1 = await req('POST', '/push/config', { token, body: { appId: 'test-id', appKey: 'test-key' } });
+  ok(pushBad1.status === 400, '小米推送缺 Secret 被拒');
+  const pushBad2 = await req('POST', '/push/config', { token, body: { appId: 'test-id', appKey: 'test-key', appSecret: 'test-secret', channelId: 'ch1' } });
+  ok(pushBad2.status === 400, '小米推送只填 Channel 不配模板被拒');
+  const pushBad3 = await req('POST', '/push/config', { token, body: { appId: 'test-id', appKey: 'test-key', appSecret: 'test-secret', channelId: 'ch1', templateId: 'tpl1', templateParam: 'not-json' } });
+  ok(pushBad3.status === 400, '小米推送非法模板参数被拒');
+  const pushSaved = await req('POST', '/push/config', { token, body: { appId: 'test-id', appKey: 'test-key', appSecret: 'test-secret' } });
+  ok(pushSaved.status === 200 && pushSaved.data.configured === true && !('appSecret' in pushSaved.data), '保存小米推送配置且不回传 Secret');
+
+  pushes.length = 0;
+  const pushTest1 = await req('POST', '/push/test', { token });
+  ok(pushTest1.status === 200 && pushTest1.data.ok === true, '发送默认通道测试推送');
+  ok(pushes.length === 1 && pushes[0].auth === 'key=test-secret' && pushes[0].form.alias === 'gby'
+    && pushes[0].form.title === '鼠窝 Nest 推送测试' && pushes[0].form['extra.notify_foreground'] === '1',
+    '默认通道测试推送表单正确');
+
+  pushes.length = 0;
+  const pushMsg = await req('POST', `/rooms/${group.id}/messages`, { token: token2, body: { type: 'text', text: '小米推送冒烟消息' } });
+  await sleep(350);
+  ok(pushMsg.status === 200 && pushes.length === 1 && pushes[0].form.alias === 'gby,mxc'
+    && pushes[0].form.title.includes('pxj') && pushes[0].form.description === '小米推送冒烟消息',
+    '群聊发消息触发小米推送给其他成员');
+
+  const pushTpl = await req('POST', '/push/config', { token, body: {
+    appId: 'test-id', appKey: 'test-key', appSecret: 'test-secret',
+    channelId: 'ch1', templateId: '1001', templateParam: '{"keywords1":"{sender}","keywords2":"{message}"}'
+  } });
+  ok(pushTpl.status === 200 && pushTpl.data.templateMode === true, '保存小米私信 Channel 与模板配置');
+  pushes.length = 0;
+  const pushTest2 = await req('POST', '/push/test', { token });
+  await sleep(100);
+  const tplForm = pushes[0]?.form || {};
+  let tplParam = {};
+  try { tplParam = JSON.parse(tplForm['extra.template_param'] || '{}'); } catch {}
+  ok(pushTest2.status === 200 && tplForm['extra.channel_id'] === 'ch1' && tplForm['extra.template_id'] === '1001'
+    && tplParam.keywords1 === '鼠窝 Nest' && tplParam.keywords2 === '推送测试成功',
+    '模板模式携带 channel_id / template_id / 填充后的 template_param');
+
+  const pushCleared = await req('DELETE', '/push/config', { token });
+  ok(pushCleared.status === 200 && pushCleared.data.configured === false, '清除小米推送本机配置');
+
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
   ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');
   const delOther = await req('DELETE', `/messages/${sent.data.message.id}`, { token: token2 });
   ok(delOther.status === 403 || delOther.status === 404, '不能撤回别人的消息');
 
-  ok(pass >= 25, `全部通过（${pass} 项）`);
+  ok(pass >= 45, `全部通过（${pass} 项）`);
   console.log(`\n🐭 冒烟测试通过：${pass} 项`);
 } catch (e) {
   console.error('\n[smoke] 失败:', e.message);
@@ -189,6 +258,7 @@ try {
   process.exitCode = 1;
 } finally {
   try { server.kill('SIGKILL'); } catch {}
+  try { pushMock.close(); } catch {}
   try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch {}
   setTimeout(() => process.exit(process.exitCode || 0), 300);
 }

@@ -25,7 +25,8 @@ fi
 
 BUILD_TOOLS="$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
 ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/android-35/android.jar"
-if [[ ! -d "$BUILD_TOOLS" || ! -f "$ANDROID_JAR" ]]; then
+MIPUSH_JAR="$ROOT/android/libs/MiPush_SDK_Client_6_0_1-C.jar"
+if [[ ! -d "$BUILD_TOOLS" || ! -f "$ANDROID_JAR" || ! -f "$MIPUSH_JAR" ]]; then
   echo "Android SDK 35 is required (platforms/android-35 and build-tools/35.x)" >&2
   exit 1
 fi
@@ -80,12 +81,12 @@ echo "[android] compiling resources"
 
 echo "[android] compiling Java"
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options \
-  -classpath "$ANDROID_JAR" \
+  -classpath "$ANDROID_JAR:$MIPUSH_JAR" \
   -d "$STAGE/obj" \
   $(find "$STAGE/src" "$STAGE/gen" -name '*.java')
 
 echo "[android] dexing"
-"$D8" --release --lib "$ANDROID_JAR" --min-api 26 --output "$STAGE/dex" $(find "$STAGE/obj" -name '*.class')
+"$D8" --release --lib "$ANDROID_JAR" --min-api 26 --output "$STAGE/dex" $(find "$STAGE/obj" -name '*.class') "$MIPUSH_JAR"
 
 UNSIGNED="$STAGE/unsigned.apk"
 cp "$WORK/base.apk" "$UNSIGNED"

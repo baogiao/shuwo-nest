@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.3.7';
-const APP_VERSION_CODE = 24;
+const APP_VERSION = '3.3.8';
+const APP_VERSION_CODE = 25;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -71,6 +71,11 @@ const state = {
   digestFieldsOpen: false,
   digestFieldsSaving: false,
   invites: [],
+  pushStatus: null,
+  pushNative: null,
+  pushBusy: false,
+  pushError: '',
+  pushPollTimer: null,
   sources: [],
   unreadNotif: 0,
   modalCleanup: null,
@@ -355,6 +360,7 @@ async function enterApp() {
   loadHome().catch(() => {});
   loadGame().catch(() => {});
   loadFeedback().catch(() => {});
+  loadPushStatus().then(syncNativePush).catch(() => {});
   loadFridayCard().catch(() => {});
   connectWS();
   switchTab(state.tab || 'chats');
@@ -3209,17 +3215,20 @@ function bindUpdateCard(view) {
 /* ================= 我的 ================= */
 async function loadMeData() {
   try {
-    const [members, sources, invites, matrix, upd] = await Promise.all([
+    const [members, sources, invites, matrix, upd, push] = await Promise.all([
       api('/members'),
       api('/sources'),
       api('/invites'),
       api('/matrix/status').catch(() => null),
-      api('/update/status').catch(() => null)
+      api('/update/status').catch(() => null),
+      api('/push/status').catch(() => null)
     ]);
     state.members = members.members;
     state.sources = sources.sources;
     state.invites = invites.invites;
     if (upd) state.updateInfo = upd;
+    if (push) state.pushStatus = push;
+    syncNativePush();
     if (matrix) {
       state.matrix = matrix;
       matrixLastSig = JSON.stringify([
@@ -3681,6 +3690,186 @@ function bindMatrixCard(view) {
   });
 }
 
+async function loadPushStatus() {
+  try {
+    state.pushStatus = await api('/push/status');
+  } catch {}
+  return state.pushStatus;
+}
+
+function readNativePush() {
+  try {
+    if (window.NestPush && typeof window.NestPush.getStatus === 'function') {
+      return JSON.parse(window.NestPush.getStatus() || '{}');
+    }
+  } catch {}
+  return null;
+}
+
+function syncNativePush() {
+  const p = state.pushStatus;
+  const me = state.me;
+  const bridge = window.NestPush;
+  if (!bridge || !me) return;
+  try {
+    if (p?.configured && p.appId && p.appKey) {
+      bridge.configure(p.appId, p.appKey, me.username || '');
+    } else if (typeof bridge.setAlias === 'function') {
+      bridge.setAlias(me.username || '');
+    }
+    state.pushNative = readNativePush();
+  } catch {}
+}
+
+function pollPushNative(tries = 5) {
+  if (state.pushPollTimer) {
+    clearTimeout(state.pushPollTimer);
+    state.pushPollTimer = null;
+  }
+  state.pushNative = readNativePush();
+  if (state.pushNative?.registered || tries <= 0) {
+    if (state.tab === 'me' && !state.pushBusy) renderMe();
+    return;
+  }
+  state.pushPollTimer = setTimeout(() => pollPushNative(tries - 1), 2200);
+}
+
+function pushCardHtml(me) {
+  const p = state.pushStatus || {};
+  const n = state.pushNative || readNativePush() || {};
+  const hasBridge = !!window.NestPush;
+  let statusText = '未配置';
+  let statusCls = 'wait';
+  if (p.configured) {
+    if (!hasBridge) {
+      statusText = '配置已保存（网页端不注册系统推送）';
+      statusCls = 'wait';
+    } else if (n.registered) {
+      statusText = `已注册 · 别名 ${n.alias || me.username}`;
+      statusCls = 'ok';
+    } else if (n.lastError) {
+      statusText = `注册失败：${n.lastError}`;
+      statusCls = 'err';
+    } else {
+      statusText = '正在向小米推送注册…';
+      statusCls = 'wait';
+    }
+  } else if (hasBridge && n.aliasSet) {
+    statusText = `等待配置（别名 ${n.alias || me.username} 已登记）`;
+    statusCls = 'wait';
+  }
+  const deviceNote = hasBridge
+    ? (n.supported ? `检测到小米设备 · ${n.manufacturer || 'Xiaomi'}` : `当前设备：${n.manufacturer || '未知'}，小米推送只在小米手机上生效`)
+    : '当前是浏览器页面，小米推送只在安卓 APK 中生效';
+  const templateMode = !!(p.channelId && p.templateId);
+  return `<div class="me-card full mx-card" id="push-card">
+    <div class="mx-head">
+      <div>
+        <h2>📲 小米推送</h2>
+        <div class="sub">走小米系统级推送通道：别人发群消息时，你就算划掉 App 也能在通知栏收到，点开直接进群聊。配置只存本机，不会上传到 GitHub 或 Matrix。</div>
+      </div>
+      <span class="mx-pill ${statusCls}">${esc(statusText)}</span>
+    </div>
+    <div class="mx-info-grid">
+      <div class="mx-info-row"><span>当前别名</span><b>${esc(me.username)}</b></div>
+      <div class="mx-info-row"><span>推送通道</span><b>${templateMode ? '私信 Channel + 模板' : '默认通道（每日限制 1 条，建议补 Channel/模板）'}</b></div>
+      <div class="mx-info-row"><span>设备</span><b>${esc(deviceNote)}</b></div>
+    </div>
+    <div class="push-form">
+      <div class="mx-field"><label>AppID</label><input class="input" id="push-app-id" value="${esc(p.appId || '')}" placeholder="小米开放平台 → 推送服务里的 AppID" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <div class="mx-field"><label>AppKey</label><input class="input" id="push-app-key" value="${esc(p.appKey || '')}" placeholder="AppKey" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <div class="mx-field"><label>AppSecret</label><input class="input" id="push-app-secret" type="password" placeholder="${p.hasSecret ? '已保存，不改就留空' : 'AppSecret（仅保存在本机）'}" autocomplete="off"></div>
+      <div class="push-form-row">
+        <div class="mx-field"><label>Channel ID（选填）</label><input class="input" id="push-channel-id" value="${esc(p.channelId || '')}" placeholder="私信通道 ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+        <div class="mx-field"><label>模板 ID（选填）</label><input class="input" id="push-template-id" value="${esc(p.templateId || '')}" placeholder="模板 ID，如 1001" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      </div>
+      <div class="mx-field"><label>模板参数 JSON（填了模板才用）</label><input class="input" id="push-template-param" value="${esc(p.templateParam || '')}" placeholder='{"keywords1":"{sender}","keywords2":"{message}"}' autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <div class="mx-hint">不填 Channel/模板会走默认通道，小米限制每台设备每天 1 条；在小米推送运营平台「消息分类管理」申请私信 Channel 和模板后填上，才能不限量实时收群消息。模板参数里可用占位符 {sender}、{message}。</div>
+    </div>
+    <div class="mx-error ${state.pushError ? 'show' : ''}" id="push-error">${esc(state.pushError || '')}</div>
+    <div class="mx-actions">
+      <button class="btn sm" id="push-save" type="button">保存并注册</button>
+      <button class="btn ghost sm" id="push-test" type="button">发送测试推送</button>
+      <button class="btn ghost sm" id="push-clear" type="button">清除本机配置</button>
+    </div>
+    <div class="mx-hint">首次配置后去手机「设置 → 应用设置 → 鼠窝 Nest」确认通知权限、允许自启动（MIUI 保活推送更稳），然后点一次「发送测试推送」验证。</div>
+  </div>`;
+}
+
+function bindPushCard(view) {
+  const card = $('#push-card', view);
+  if (!card) return;
+  const errEl = $('#push-error', card);
+  const showErr = (msg) => {
+    state.pushError = msg || '';
+    if (!errEl) return;
+    errEl.textContent = msg || '';
+    errEl.classList.toggle('show', !!msg);
+  };
+  const refresh = async () => {
+    const native = readNativePush();
+    if (native) state.pushNative = native;
+    if (state.tab === 'me' && !state.pushBusy) renderMe();
+  };
+  $('#push-save', card)?.addEventListener('click', async () => {
+    if (state.pushBusy) return;
+    state.pushBusy = true;
+    showErr('');
+    try {
+      const d = await api('/push/config', {
+        method: 'POST',
+        body: {
+          appId: $('#push-app-id', card)?.value || '',
+          appKey: $('#push-app-key', card)?.value || '',
+          appSecret: $('#push-app-secret', card)?.value || '',
+          channelId: $('#push-channel-id', card)?.value || '',
+          templateId: $('#push-template-id', card)?.value || '',
+          templateParam: $('#push-template-param', card)?.value || ''
+        }
+      });
+      state.pushStatus = d;
+      state.pushBusy = false;
+      syncNativePush();
+      renderMe();
+      toast('配置已保存，正在注册小米推送');
+      pollPushNative(5);
+    } catch (e) {
+      state.pushBusy = false;
+      showErr(e.message || '保存失败');
+    }
+  });
+  $('#push-test', card)?.addEventListener('click', async () => {
+    if (state.pushBusy) return;
+    state.pushBusy = true;
+    showErr('');
+    try {
+      await api('/push/test', { method: 'POST' });
+      state.pushBusy = false;
+      toast('测试推送已发出，去桌面或锁屏看看能不能收到');
+    } catch (e) {
+      state.pushBusy = false;
+      showErr(e.message || '测试推送失败');
+    }
+  });
+  $('#push-clear', card)?.addEventListener('click', async () => {
+    if (state.pushBusy) return;
+    state.pushBusy = true;
+    showErr('');
+    try {
+      const d = await api('/push/config', { method: 'DELETE' });
+      state.pushStatus = d;
+      try { window.NestPush?.disable?.(); } catch {}
+      state.pushNative = readNativePush();
+      state.pushBusy = false;
+      renderMe();
+      toast('已清除本机小米推送配置');
+    } catch (e) {
+      state.pushBusy = false;
+      showErr(e.message || '清除失败');
+    }
+  });
+}
+
 function renderMe() {
   const view = $('#view-me');
   const me = state.me;
@@ -3714,6 +3903,8 @@ function renderMe() {
       </div>
 
       ${matrixCardHtml(me)}
+
+      ${pushCardHtml(me)}
 
       ${updateCardHtml(me)}
 
@@ -3822,6 +4013,7 @@ function renderMe() {
 
   bindBiliMeCard();
   bindMatrixCard(view);
+  bindPushCard(view);
   bindUpdateCard(view);
   updateBiliAccountBtn();
   if (!state.biliAccountLoaded) loadBiliAccount().catch(() => {});

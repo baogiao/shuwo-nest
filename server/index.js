@@ -23,6 +23,7 @@ const feedbackMod = await import('./feedback.js');
 const { bus } = await import('./bus.js');
 const { FIXED_INVITES, findFixedInvite, normalizeInviteCode } = await import('./fixed-invites.js');
 const matrixMod = await import('./matrix.js');
+const mipush = await import('./mipush.js');
 
 const app = express();
 const PORT = Number(process.env.PORT || 8787);
@@ -140,6 +141,9 @@ async function createMessage(room, user, type, content, opts = {}) {
   const row = insertMessage({ roomId: room.id, userId: user.id, type, content, clientId });
   const message = hydrateMessage(row);
   bus.emit('room:message', { roomId: room.id, message });
+  if (room.type === 'group') {
+    mipush.notifyChatMessage({ roomId: room.id, sender: user, message }).catch(() => {});
+  }
   let syncError = null;
   if (room.type === 'group') {
     try {
@@ -359,6 +363,27 @@ app.post('/api/matrix/room/invite', auth, wrap(async (req, res) => {
 
 // ---------- 云端更新推送（Matrix 房间事件） ----------
 app.get('/api/update/status', auth, (req, res) => res.json(matrixMod.updateStatus()));
+
+// ---------- 小米推送（群聊离线通知） ----------
+app.get('/api/push/status', auth, (req, res) => res.json(mipush.pushStatus()));
+
+app.post('/api/push/config', auth, (req, res) => {
+  try {
+    res.json(mipush.savePushConfig(req.body || {}));
+  } catch (e) {
+    res.status(400).json({ error: e.message || '保存小米推送配置失败' });
+  }
+});
+
+app.delete('/api/push/config', auth, (req, res) => res.json(mipush.clearPushConfig()));
+
+app.post('/api/push/test', auth, async (req, res) => {
+  try {
+    res.json(await mipush.testPush(req.user));
+  } catch (e) {
+    res.status(502).json({ error: e.message || '测试推送失败' });
+  }
+});
 
 app.post('/api/update/invite-bot', auth, wrap(async (req, res) => {
   if (req.user?.role !== 'admin') return res.status(403).json({ error: '只有窝主能拉更新助手进房' });

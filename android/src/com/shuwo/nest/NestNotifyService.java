@@ -153,7 +153,11 @@ public class NestNotifyService extends Service {
                         }
                         if (!prefs.getBoolean("ui_active", false)) {
                             try {
-                                notifyItem(item);
+                                // 小米推送已注册且别名生效时，群消息交给 MiPush 通知栏，避免和本机轮询重复提醒。
+                                boolean mipushReady = NestPush.isReady(getApplicationContext());
+                                if (!("message".equals(item.optString("kind", "message")) && mipushReady)) {
+                                    notifyItem(item);
+                                }
                             } catch (Exception ignored) {
                             }
                         }
