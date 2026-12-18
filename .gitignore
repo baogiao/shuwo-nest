@@ -1,0 +1,22 @@
+# dependencies / build outputs
+node_modules/
+dist/
+radar/target/
+latest.json
+*.apk
+*.aab
+
+# local runtime data & uploads
+data/*.db
+data/*.db-*
+data/*.log
+data/uploads/
+.env
+*.tmp
+.DS_Store
+
+# secrets — never commit
+*.keystore
+*.jks
+*.p12
+nest-updater-account.json

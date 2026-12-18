@@ -1,0 +1,12 @@
+{
+  "name": "鼠窝 Nest",
+  "short_name": "鼠窝",
+  "description": "哥几个的私人基地：群聊、B站视频在线看、领域进展每日速递",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080c0a",
+  "theme_color": "#0a0f0d",
+  "icons": [
+    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

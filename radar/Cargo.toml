@@ -1,0 +1,20 @@
+[package]
+name = "nest-radar"
+version = "1.0.0"
+edition = "2021"
+description = "鼠窝 Nest 的进展雷达：并发抓取 arXiv / OpenAlex / RSS，输出统一 JSON"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["tls", "json", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+feed-rs = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

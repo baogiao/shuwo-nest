@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+// 鼠窝 Nest 冒烟测试：起一个临时数据目录的服务，把核心链路走一遍（不依赖 Matrix / 外网）
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import WebSocket from 'ws';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PORT = Number(process.env.SMOKE_PORT || 8791);
+const BASE = `http://127.0.0.1:${PORT}`;
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-smoke-'));
+
+// 64x64 绿色 PNG，用于验证表情导入
+const TINY_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAFklEQVR4nO3BAQEAAACCIP+vbkhAAQAAAAB4nGNgYGBkAAAAZgABl6X0HQAAAABJRU5ErkJggg==';
+
+let pass = 0;
+function ok(cond, name, extra = '') {
+  if (!cond) {
+    console.error(`✗ ${name} ${extra}`);
+    process.exitCode = 1;
+    throw new Error(`FAIL: ${name}`);
+  }
+  pass++;
+  console.log(`✓ ${name}`);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function req(method, p, { token, body } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(BASE + '/api' + p, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  return { status: res.status, data };
+}
+
+const server = spawn(process.execPath, ['server/index.js'], {
+  cwd: ROOT,
+  env: { ...process.env, PORT: String(PORT), NEST_DATA_DIR: DATA_DIR, NEST_NO_AUTO_FETCH: '1' },
+  stdio: ['ignore', 'pipe', 'pipe']
+});
+let logs = '';
+server.stdout.on('data', (d) => (logs += d));
+server.stderr.on('data', (d) => (logs += d));
+
+try {
+  let ready = false;
+  for (let i = 0; i < 120; i++) {
+    try {
+      const r = await fetch(BASE + '/api/health');
+      if (r.ok) { ready = true; break; }
+    } catch {}
+    await sleep(300);
+  }
+  ok(ready, '服务启动 + 自动种子');
+  const health = await (await fetch(BASE + '/api/health')).json();
+  ok(health.ok === true && health.name === 'nest', 'health 接口');
+
+  const noauth = await req('GET', '/rooms');
+  ok(noauth.status === 401, '未登录访问 /rooms 被拒');
+
+  const bad = await req('POST', '/auth/invite', { body: { code: 'nope' } });
+  ok(bad.status === 400, '错误邀请码被拒');
+  const login = await req('POST', '/auth/invite', { body: { code: 'gby' } });
+  ok(login.status === 200 && login.data.token && login.data.user.role === 'admin', '管理员邀请码进入');
+  const token = login.data.token;
+
+  const login2 = await req('POST', '/auth/invite', { body: { code: 'pxj' } });
+  ok(login2.status === 200 && login2.data.user.role === 'member', '普通成员邀请码进入');
+  const token2 = login2.data.token;
+
+  const rooms = await req('GET', '/rooms', { token });
+  const group = rooms.data.rooms.find((r) => r.type === 'group');
+  ok(group && group.id === 1 && group.memberCount === 3, '群聊存在且 3 个成员');
+  const hist = await req('GET', `/rooms/${group.id}/messages`, { token });
+  ok(hist.data.messages.length >= 7, '种子消息已写入');
+  ok(hist.data.messages.some((m) => m.type === 'video' && m.content.bvid), '种子视频卡片存在');
+
+  const sent = await req('POST', `/rooms/${group.id}/messages`, { token, body: { type: 'text', text: '冒烟测试：大家好 🐭' } });
+  ok(sent.status === 200 && sent.data.message.type === 'text', '发送文本消息');
+  const empty = await req('POST', `/rooms/${group.id}/messages`, { token, body: { type: 'text', text: '   ' } });
+  ok(empty.status === 400, '空消息被拒');
+
+  // 表情包导入 / 去重 / 发送 / 删除
+  const st1 = await req('POST', '/stickers', { token, body: { image: `data:image/png;base64,${TINY_PNG}`, name: 'smoke.png' } });
+  ok(st1.status === 200 && st1.data.sticker?.id, '导入表情包');
+  const stDup = await req('POST', '/stickers', { token, body: { image: `data:image/png;base64,${TINY_PNG}`, name: 'again.png' } });
+  ok(stDup.status === 200 && stDup.data.duplicate === true, '重复表情自动去重');
+  const stickerMsg = await req('POST', `/rooms/${group.id}/messages`, { token, body: { type: 'sticker', stickerId: st1.data.sticker.id } });
+  ok(stickerMsg.status === 200 && stickerMsg.data.message.type === 'sticker', '发送表情消息');
+  const stickers = await req('GET', '/stickers', { token });
+  ok(stickers.data.stickers.length === 1, '表情库列表');
+  const delSticker = await req('DELETE', `/stickers/${st1.data.sticker.id}`, { token });
+  ok(delSticker.status === 200, '删除表情');
+
+  // WebSocket：另一个哥们发消息，我能实时收到
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?token=${token}`);
+  const hello = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('ws hello timeout')), 5000);
+    ws.on('message', (raw) => {
+      const ev = JSON.parse(String(raw));
+      if (ev.type === 'hello') { clearTimeout(t); resolve(ev); }
+    });
+    ws.on('error', reject);
+  });
+  ok(!!hello, 'WebSocket 鉴权连接成功');
+
+  const incoming = new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('ws message timeout')), 5000);
+    const onMsg = (raw) => {
+      const ev = JSON.parse(String(raw));
+      if (ev.type === 'message' && ev.message.content.text === '来自 pxj 的实时消息') {
+        clearTimeout(t); ws.off('message', onMsg); resolve(ev);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+  await req('POST', `/rooms/${group.id}/messages`, { token: token2, body: { type: 'text', text: '来自 pxj 的实时消息' } });
+  const ev = await incoming;
+  ok(ev.roomId === group.id && ev.message.user.nickname === 'pxj', 'WebSocket 实时收到新消息');
+  ws.close();
+
+  // 私聊已关闭；成员列表与已读接口正常
+  const dm = await req('POST', '/dm/2', { token });
+  ok(dm.status === 410, '私聊接口已关闭');
+  const roomDetail = await req('GET', `/rooms/${group.id}`, { token });
+  ok(roomDetail.status === 200 && roomDetail.data.room.members.length === 3, '群成员列表');
+  const readRes = await req('POST', `/rooms/${group.id}/read`, { token: token2, body: { lastId: 999999 } });
+  ok(readRes.status === 200, '标记已读');
+
+  // 进展 / 速递 / 个人设置
+  const fields = await req('GET', '/fields', { token });
+  ok(fields.data.fields.length >= 10, '领域列表');
+  const digest = await req('GET', '/digest', { token });
+  ok(digest.data.digest && digest.data.digest.sections?.paper, '今日速递接口结构');
+  const patch = await req('PATCH', '/me', { token, body: { fields: ['ai', 'battery', 'quantum'], keywords: 'NAS, 锌碘', notify_time: '07:30' } });
+  ok(patch.data.user.fields.includes('quantum') && patch.data.user.notify_time === '07:30', '修改领域 / 关键词 / 推送时间');
+  const badTime = await req('PATCH', '/me', { token, body: { notify_time: '99:99' } });
+  ok(badTime.status === 400, '非法推送时间被拒');
+
+  // 自定义信息源
+  const src = await req('POST', '/sources', { token, body: { name: '测试公众号', url: 'https://example.com/feed.xml', kind: 'wechat', fields: ['ai'] } });
+  ok(src.status === 200 && src.data.sources.some((s) => s.name === '测试公众号' && s.custom), '添加自定义 RSS 源');
+  const dup = await req('POST', '/sources', { token, body: { name: '重复', url: 'https://example.com/feed.xml' } });
+  ok(dup.status === 409, '重复源被拒');
+  const del = await req('DELETE', `/sources/${src.data.sources.find((s) => s.custom).id}`, { token });
+  ok(del.status === 200 && !del.data.sources.some((s) => s.name === '测试公众号'), '删除自定义源');
+
+  // 云端更新状态（默认未登录 Matrix）
+  const upd = await req('GET', '/update/status', { token });
+  ok(upd.status === 200 && upd.data.matrixLoggedIn === false && /^@.+:exarius\.org$/.test(upd.data.botUserId || ''), '云端更新状态接口');
+  const updDenied = await req('POST', '/update/invite-bot', { token: token2 });
+  ok(updDenied.status === 403, '普通成员不能拉更新助手');
+
+  // 撤回权限
+  const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
+  ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');
+  const delOther = await req('DELETE', `/messages/${sent.data.message.id}`, { token: token2 });
+  ok(delOther.status === 403 || delOther.status === 404, '不能撤回别人的消息');
+
+  ok(pass >= 25, `全部通过（${pass} 项）`);
+  console.log(`\n🐭 冒烟测试通过：${pass} 项`);
+} catch (e) {
+  console.error('\n[smoke] 失败:', e.message);
+  console.error('--- server log ---\n' + logs.split('\n').slice(-30).join('\n'));
+  process.exitCode = 1;
+} finally {
+  try { server.kill('SIGKILL'); } catch {}
+  try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch {}
+  setTimeout(() => process.exit(process.exitCode || 0), 300);
+}

@@ -1,0 +1,46 @@
+name: Publish OTA update (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已发布的 Release tag（例如 v3.3.6）'
+        required: true
+        type: string
+      room_id:
+        description: '可选：指定 Matrix 同步房间 ID（默认用 Secret NEST_MATRIX_ROOM_ID 或助手已加入的房间）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: 补推 Matrix 云端更新事件
+    runs-on: ubuntu-latest
+    environment: ota-publish
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载对应 Release 的 latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$TAG" in
+            v*) ;;
+            *) echo "::error::tag 必须以 v 开头，例如 v3.3.6"; exit 1 ;;
+          esac
+          mkdir -p assets
+          gh release download "$TAG" --pattern latest.json --dir assets --clobber
+          cat assets/latest.json
+      - name: 推送到 Matrix 同步房间
+        env:
+          NEST_UPDATER_ACCOUNT_JSON: ${{ secrets.NEST_UPDATER_ACCOUNT_JSON }}
+          NEST_MATRIX_ROOM_ID: ${{ inputs.room_id || secrets.NEST_MATRIX_ROOM_ID }}
+        run: |
+          if [ -z "$NEST_UPDATER_ACCOUNT_JSON" ]; then
+            echo "::error::缺少 Secret NEST_UPDATER_ACCOUNT_JSON，见 README 的「一次性配置」"
+            exit 1
+          fi
+          python3 scripts/cloud_publish.py --manifest assets/latest.json

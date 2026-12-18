@@ -1,0 +1,17 @@
+services:
+  nest:
+    build: .
+    container_name: nest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      HOST: 0.0.0.0
+      PORT: 8787
+      NEST_DATA_DIR: /app/data
+      FETCH_INTERVAL_MIN: ${FETCH_INTERVAL_MIN:-45}
+      OPENALEX_API_KEY: ${OPENALEX_API_KEY:-}
+      NEST_NO_AUTO_FETCH: ${NEST_NO_AUTO_FETCH:-}
+    volumes:
+      - ./data:/app/data

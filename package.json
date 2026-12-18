@@ -1,0 +1,26 @@
+{
+  "name": "nest-app",
+  "version": "3.3.6",
+  "description": "鼠窝 Nest — 哥几个的私人基地：群聊、B站视频在线一起看、领域进展每日速递",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "seed": "node server/seed.js",
+    "smoke": "node scripts/smoke.mjs",
+    "test": "node scripts/check-js.mjs && node scripts/smoke.mjs",
+    "radar:build": "cd radar && cargo build --release && mkdir -p bin && cp target/release/nest-radar bin/nest-radar",
+    "radar:test": "cd radar && cargo test",
+    "check:js": "node scripts/check-js.mjs",
+    "manifest": "node scripts/make-update-manifest.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  },
+  "license": "MIT"
+}
