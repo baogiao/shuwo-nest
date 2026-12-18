@@ -21,12 +21,14 @@ import { bus } from './bus.js';
 import { nowISO, hashPassword, randomId, sleep } from './util.js';
 import { FIXED_INVITES } from './fixed-invites.js';
 import * as friday from './friday.js';
+import * as feedback from './feedback.js';
 
 const DEFAULT_HOMESERVER = 'https://exarius.org';
 const PHOTO_DIR = path.join(DATA_DIR, 'uploads', 'friday');
 const STICKER_DIR = path.join(DATA_DIR, 'uploads', 'stickers');
 const MATRIX_COMMENT_EVENT = 'com.shuwo.friday';
 const MATRIX_UPDATE_EVENT = 'com.shuwo.update';
+const MATRIX_FEEDBACK_EVENT = 'com.shuwo.feedback';
 const UPDATE_BOT_USER_ID = '@shuwo_updater_e3a6:exarius.org';
 
 let syncAbort = null;
@@ -673,6 +675,24 @@ async function applyFridayEvent(cfg, event) {
   markEventSeen(evId);
 }
 
+async function applyFeedbackEvent(cfg, event) {
+  const evId = event?.event_id;
+  if (!evId || eventSeen(evId)) return;
+  const c = event.content || {};
+  const isOwnSender = event.sender === cfg.userId;
+  const user = resolveLocalUser(cfg, event.sender, c, isOwnSender);
+  if (!user) { markEventSeen(evId); return; }
+  try {
+    const res = feedback.applyRemoteFeedback(user.id, c);
+    if (res.changed) {
+      bus.emit('feedback:update', { count: feedback.countFeedback(), item: res.item });
+    }
+  } catch (e) {
+    console.warn('[matrix] apply feedback event:', e.message);
+  }
+  markEventSeen(evId);
+}
+
 async function applyRoomEvent(cfg, roomId, event) {
   if (!event || !event.type) return;
   if (event.type === 'm.room.message') {
@@ -681,6 +701,8 @@ async function applyRoomEvent(cfg, roomId, event) {
     applyRedaction(cfg, event);
   } else if (event.type === MATRIX_COMMENT_EVENT) {
     await applyFridayEvent(cfg, event);
+  } else if (event.type === MATRIX_FEEDBACK_EVENT) {
+    await applyFeedbackEvent(cfg, event);
   } else if (event.type === MATRIX_UPDATE_EVENT) {
     applyUpdateEvent(event);
   }
@@ -1513,6 +1535,38 @@ export async function revokeMessage(row) {
     return { ok: true };
   } catch (e) {
     return { error: friendlyError(e) };
+  }
+}
+
+export async function pushFeedback(user, item) {
+  const cfg = readCfg();
+  if (!cfg) return { skipped: true };
+  if (!cfg.roomId) return { error: '还没选同步房间，意见只保存在本机' };
+  const txnId = `nest-fb-${Date.now()}-${randomId(5)}`;
+  const content = {
+    v: 1,
+    clientId: item.clientId || '',
+    text: item.text,
+    created_at: item.createdAt || nowISO(),
+    username: user.username,
+    nickname: user.nickname,
+    avatar: user.avatar,
+    color: user.color
+  };
+  try {
+    const data = await mxRequest(
+      cfg.hs,
+      cfg.token,
+      'PUT',
+      `/_matrix/client/v3/rooms/${encodeURIComponent(cfg.roomId)}/send/${encodeURIComponent(MATRIX_FEEDBACK_EVENT)}/${encodeURIComponent(txnId)}`,
+      content,
+      { timeout: 12000 }
+    );
+    return { eventId: data?.event_id || '' };
+  } catch (e) {
+    const msg = friendlyError(e);
+    console.warn('[matrix] send feedback:', msg);
+    return { error: msg };
   }
 }
 

@@ -207,6 +207,15 @@ CREATE TABLE IF NOT EXISTS native_notifications (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_native_notify_dedupe ON native_notifications(dedupe_key) WHERE dedupe_key IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_id TEXT UNIQUE,
+  user_id INTEGER,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(id);
+
 CREATE TABLE IF NOT EXISTS matrix_seen_events (
   event_id TEXT PRIMARY KEY,
   ts TEXT NOT NULL

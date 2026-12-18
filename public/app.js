@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.3.6';
-const APP_VERSION_CODE = 23;
+const APP_VERSION = '3.3.7';
+const APP_VERSION_CODE = 24;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -42,6 +42,14 @@ const state = {
   gameLoading: false,
   gameRefreshing: false,
   gameError: '',
+  gameShowAll: false,
+  gameDetailCache: {},
+  gameDetailToken: 0,
+  gameDetailId: null,
+  feedbackItems: [],
+  feedbackCount: 0,
+  feedbackLoaded: false,
+  feedbackSending: false,
   mediaReturnTab: 'chats',
   mediaTrainer: null,
   typing: {},
@@ -346,6 +354,7 @@ async function enterApp() {
   await loadRooms();
   loadHome().catch(() => {});
   loadGame().catch(() => {});
+  loadFeedback().catch(() => {});
   loadFridayCard().catch(() => {});
   connectWS();
   switchTab(state.tab || 'chats');
@@ -497,6 +506,15 @@ function handleWS(ev) {
       }
       if (state.tab === 'digest') loadDigest(true).catch(() => {});
     }
+  }
+  if (ev.type === 'feedback:update') {
+    updateFeedbackBadge(Number(ev.count));
+    if (ev.item && !(state.feedbackItems || []).some((x) => x.clientId === ev.item.clientId)) {
+      state.feedbackItems = [ev.item, ...(state.feedbackItems || [])];
+      state.feedbackLoaded = true;
+      updateFeedbackModalDom();
+    }
+    return;
   }
   if (ev.type === 'friday:update') {
     loadFridayCard(true).catch(() => {});
@@ -802,18 +820,32 @@ async function shareHomeItem(type, key, btn) {
   }
 }
 
-/* ================= 首页：游戏资讯 · 下载资源 ================= */
-function gameNewsCardHtml(it, idx) {
-  const src = it.source || '游戏资讯';
-  const linkText = src === '小黑盒' ? '去小黑盒看原文 ↗' : `看${src}原文 ↗`;
-  return `<article class="gn-card">
-    <div class="hf-top"><span class="kind-tag game">${esc(src)}</span><span>·</span><span>${fmtRel(it.publishedAt)}</span></div>
-    <div class="gn-title">${esc(it.title || '')}</div>
-    ${it.summary ? `<div class="hf-sum">${esc(it.summary)}</div>` : ''}
-    <div class="hf-actions">
-      <button class="hf-btn" data-share-game="${idx}">分享到群</button>
-      <a class="hf-btn ghost" href="${esc(it.url || '#')}" target="_blank" rel="noopener noreferrer">${esc(linkText)}</a>
+/* ================= 首页：小黑盒热榜 ================= */
+function fmtGameNum(n) {
+  const v = Number(n) || 0;
+  if (v >= 100000000) return `${(v / 100000000).toFixed(1).replace(/\.0$/, '')}亿`;
+  if (v >= 10000) return `${(v / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+  return String(v);
+}
+
+function gameCardHtml(it, idx) {
+  const rank = Number(it.rank) || idx + 1;
+  const cover = it.cover
+    ? `<div class="gn-cover"><img src="${esc(it.cover)}" loading="lazy" alt="" referrerpolicy="no-referrer"><span class="gn-rank r${rank <= 3 ? rank : 0}">${rank}</span></div>`
+    : `<div class="gn-cover noimg"><span class="gn-rank r${rank <= 3 ? rank : 0}">${rank}</span><i>${esc((it.title || '盒').slice(0, 1))}</i></div>`;
+  const topics = (it.topics || []).slice(0, 2).map((t) => `<span class="gn-topic">${esc(t)}</span>`).join('');
+  return `<article class="gn-card" data-game-open="${esc(it.id)}" role="button" tabindex="0">
+    ${cover}
+    <div class="gn-main">
+      <div class="gn-title">${esc(it.title || '')}</div>
+      <div class="gn-meta">
+        ${topics}
+        <span class="gn-stat">👁 ${fmtGameNum(it.click)}</span>
+        <span class="gn-stat">💬 ${fmtGameNum(it.comments)}</span>
+        <span class="gn-time">${fmtRel(it.publishedAt)}</span>
+      </div>
     </div>
+    <button class="gn-share" data-share-game="${esc(it.id)}" title="分享到群" aria-label="分享到群">↗</button>
   </article>`;
 }
 
@@ -822,44 +854,51 @@ function renderGameSection() {
   if (!box) return;
   const d = state.gameData;
   const refreshing = state.gameRefreshing || state.gameLoading;
-  const news = d?.news || [];
-  const resources = d?.resources || [];
-  let sub = '小黑盒游戏新闻 · 上滑刷新';
-  if (d?.source && d?.updated_at) sub = `${d.source} · 更新于 ${fmtRel(d.updated_at)}${d.stale ? ' · 缓存' : ''} · 上滑刷新`;
-  else if (state.gameError) sub = '游戏资讯暂时没连上，点刷新重试';
+  const all = d?.items || [];
+  const items = state.gameShowAll ? all : all.slice(0, 10);
+  let sub = '小黑盒热榜 · 点条目直接看 · 上滑刷新';
+  if (d?.source && d?.updated_at) sub = `${d.source} · 更新于 ${fmtRel(d.updated_at)}${d.stale ? ' · 缓存' : ''} · 点条目看详情`;
 
   let newsBody = '';
   if (!d && state.gameLoading) {
-    newsBody = `<div class="home-loading">正在连小黑盒抓游戏新闻…</div>`;
-  } else if (news.length) {
-    newsBody = `<div class="gn-list">${news.slice(0, 6).map(gameNewsCardHtml).join('')}</div>`;
+    newsBody = `<div class="home-loading">正在连小黑盒抓热榜…</div>`;
+  } else if (items.length) {
+    newsBody = `<div class="gn-list">${items.map(gameCardHtml).join('')}</div>`
+      + (all.length > 10
+        ? `<button class="gn-more" id="game-show-more">${state.gameShowAll ? '收起，只看前 10 条' : `展开全部 ${all.length} 条`}</button>`
+        : '');
   } else if (state.gameError || d?.error) {
-    newsBody = `<div class="home-empty">游戏资讯没抓上来：${esc(state.gameError || d?.error || '稍后再试')}<br>下载资源照常能用，点右上角刷新再试</div>`;
+    newsBody = `<div class="home-empty">小黑盒热榜没抓上来：${esc(state.gameError || d?.error || '稍后再试')}<br>点右上角刷新再试</div>`;
   } else if (state.gameLoading) {
-    newsBody = `<div class="home-loading">正在连小黑盒抓游戏新闻…</div>`;
+    newsBody = `<div class="home-loading">正在连小黑盒抓热榜…</div>`;
   } else {
-    newsBody = `<div class="home-empty">今天还没抓到游戏新闻，点刷新抓一批</div>`;
+    newsBody = `<div class="home-empty">热榜暂时是空的，点刷新抓一批</div>`;
   }
 
-  const resBody = resources.length
-    ? `<div class="gn-subhead"><span>下载资源</span><small>正版平台 · 补丁工具 · Mod</small></div>
-       <div class="game-res-grid">${resources.map((r) => `<a class="gr-card" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">
-         <span class="gr-ico">${esc(r.icon || '🎮')}</span>
-         <span class="gr-main"><strong>${esc(r.name)}</strong><small>${esc(r.desc || '')}</small></span>
-         <span class="gr-arrow">↗</span>
-       </a>`).join('')}</div>`
-    : '';
-
   box.innerHTML = `<div class="hs-head">
-      <div><h2>游戏资讯 · 下载资源</h2><div class="hs-sub">${esc(sub)}</div></div>
+      <div><h2>小黑盒热榜</h2><div class="hs-sub">${esc(sub)}</div></div>
       <button class="hs-btn" id="game-refresh" ${refreshing ? 'disabled' : ''}>${refreshing ? '刷新中…' : '↻ 刷新'}</button>
     </div>
-    ${newsBody}
-    ${resBody}`;
+    ${newsBody}`;
 
   $('#game-refresh', box)?.addEventListener('click', () => refreshGame());
+  $('#game-show-more', box)?.addEventListener('click', () => {
+    state.gameShowAll = !state.gameShowAll;
+    renderGameSection();
+  });
+  $$('.gn-cover img', box).forEach((img) => img.addEventListener('error', () => img.remove()));
+  $$('[data-game-open]', box).forEach((el) => {
+    const go = (e) => {
+      if (e.target.closest('[data-share-game]')) return;
+      openGameDetail(el.dataset.gameOpen).catch(() => {});
+    };
+    el.addEventListener('click', go);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(e); }
+    });
+  });
   $$('[data-share-game]', box).forEach((b) =>
-    b.addEventListener('click', () => shareGameNews(Number(b.dataset.shareGame), b))
+    b.addEventListener('click', (e) => { e.stopPropagation(); shareGameItemById(b.dataset.shareGame, b); })
   );
 }
 
@@ -887,22 +926,129 @@ async function refreshGame(silent = false) {
     const d = await api('/game?refresh=1');
     state.gameData = d;
     state.gameError = '';
-    if (!silent) toast(d.stale ? '小黑盒没连上，先用上次缓存' : '游戏资讯已刷新');
+    state.gameDetailCache = {};
+    if (!silent) toast(d.stale ? '小黑盒没连上，先用上次缓存' : '小黑盒热榜已刷新');
   } catch (e) {
     state.gameError = e.message || '刷新失败';
-    if (!silent) toast('游戏资讯刷新没成功，稍后再试', true);
+    if (!silent) toast('小黑盒热榜刷新没成功，稍后再试', true);
   }
   state.gameRefreshing = false;
   renderGameSection();
 }
 
-async function shareGameNews(idx, btn) {
-  const gid = state.rooms.find((r) => r.type === 'group')?.id || 1;
-  const it = state.gameData?.news?.[idx];
+function gameItemById(id) {
+  return (state.gameData?.items || []).find((x) => String(x.id) === String(id)) || null;
+}
+
+function gameDetailHtml(item, detail, loading, err) {
+  const d = detail || item || {};
+  const topics = (d.topics || []).slice(0, 3).map((t) => `<span class="gd-topic">#${esc(t)}</span>`).join('');
+  const author = d.author?.username
+    ? `<span class="gd-author">${d.author.avatar ? `<img src="${esc(d.author.avatar)}" alt="" referrerpolicy="no-referrer">` : '<i>盒</i>'}${esc(d.author.username)}</span>`
+    : '';
+  const warn = err || d.warning || '';
+  let body;
+  if (loading) {
+    body = `<div class="gd-skeleton"><span></span><span></span><span></span><span></span></div>`;
+  } else if (Array.isArray(d.blocks) && d.blocks.length) {
+    body = d.blocks.map((b) => {
+      if (b.type === 'image' && b.url) return `<img class="gd-img" src="${esc(b.url)}" loading="lazy" alt="" referrerpolicy="no-referrer">`;
+      return `<p class="gd-p">${esc(b.text || '')}</p>`;
+    }).join('');
+  } else {
+    body = `<div class="gd-empty">${esc(warn || '这篇内容暂时没有正文，点下面重新拉取试试')}</div>`;
+  }
+  const cm = (d.commentList || []).slice(0, 8);
+  const cmHtml = cm.length
+    ? `<div class="gd-sec-title">热评</div><div class="gd-comments">${cm.map((c) => `<div class="gd-cm">
+        <div class="gd-cm-av">${c.user?.avatar ? `<img src="${esc(c.user.avatar)}" alt="" referrerpolicy="no-referrer">` : '<i>盒</i>'}</div>
+        <div class="gd-cm-main">
+          <div class="gd-cm-top"><strong>${esc(c.user?.nickname || '盒友')}</strong><span>${esc(c.ip || '')}${c.ip ? ' · ' : ''}${fmtRel(c.createdAt)}</span></div>
+          <div class="gd-cm-text">${esc(c.text || '')}</div>
+          <div class="gd-cm-meta">👍 ${c.up || 0}${c.replies ? ` · ${c.replies} 条回复` : ''}</div>
+        </div>
+      </div>`).join('')}</div>`
+    : '';
+  return `${modalHead('小黑盒热榜')}
+    <div class="modal-body gd-body">
+      <h2 class="gd-title">${esc(d.title || '热榜帖子')}</h2>
+      <div class="gd-meta">${author}<span>${fmtRel(d.createAt || d.publishedAt)}</span><span>👁 ${fmtGameNum(d.click)}</span><span>💬 ${fmtGameNum(d.comments)}</span></div>
+      ${topics ? `<div class="gd-topics">${topics}</div>` : ''}
+      ${warn ? `<div class="gd-warn">${esc(warn)}</div>` : ''}
+      <div class="gd-content">${body}</div>
+      ${cmHtml}
+      <div class="gd-foot">
+        <button class="btn ghost sm" id="gd-share" type="button">分享到群</button>
+        <button class="btn ghost sm" id="gd-refresh" type="button">↻ 重新拉取</button>
+      </div>
+    </div>`;
+}
+
+function showGameDetail(item, detail, loading, err) {
+  const merged = detail && item
+    ? {
+        ...detail,
+        click: detail.click || item.click || 0,
+        comments: detail.comments || item.comments || 0,
+        topics: (detail.topics && detail.topics.length) ? detail.topics : (item.topics || [])
+      }
+    : (detail || item || {});
+  openModal(gameDetailHtml(item, merged, loading, err), { cls: 'gd-modal' });
+  const root = $('#modal-root');
+  $$('.gd-img', root).forEach((img) => img.addEventListener('error', () => img.remove()));
+  $$('.gd-author img, .gd-cm-av img', root).forEach((img) => img.addEventListener('error', () => img.remove()));
+  const target = merged;
+  $('#gd-share', root)?.addEventListener('click', (e) => shareGameItem(target, e.currentTarget));
+  $('#gd-refresh', root)?.addEventListener('click', () => {
+    if (!target.id) return;
+    openGameDetail(target.id, true).catch(() => {});
+  });
+}
+
+async function openGameDetail(id, force = false) {
+  const gid = String(id || '').trim();
+  if (!gid) return;
+  const item = gameItemById(gid) || { id: gid, title: '热榜帖子', blocks: [], commentList: [] };
+  state.gameDetailId = gid;
+  const token = ++state.gameDetailToken;
+  const cached = state.gameDetailCache[gid];
+  if (!force && cached && Date.now() - cached.at < 10 * 60_000) {
+    showGameDetail(item, cached.detail, false, '');
+    return;
+  }
+  showGameDetail(item, null, true, '');
+  try {
+    const detail = await api(`/game/detail/${encodeURIComponent(gid)}${force ? '?refresh=1' : ''}`);
+    if (state.gameDetailToken !== token) return;
+    state.gameDetailCache[gid] = { at: Date.now(), detail };
+    showGameDetail(item, detail, false, '');
+  } catch (e) {
+    if (state.gameDetailToken !== token) return;
+    const fallback = {
+      id: gid,
+      title: item.title,
+      summary: item.summary,
+      author: { username: '小黑盒热榜', avatar: '' },
+      createAt: item.publishedAt,
+      click: item.click || 0,
+      comments: item.comments || 0,
+      up: item.up || 0,
+      topics: item.topics || [],
+      blocks: item.summary ? [{ type: 'text', text: item.summary }] : [],
+      commentList: [],
+      url: item.url || ''
+    };
+    showGameDetail(item, fallback, false, e.message || '详情暂时拉不到，先看热榜摘要');
+  }
+}
+
+async function shareGameItem(it, btn) {
   if (!it) return;
-  const lines = [`【${it.source || '游戏资讯'}】${it.title || ''}`];
+  const gid = state.rooms.find((r) => r.type === 'group')?.id || 1;
+  const lines = [`【小黑盒热榜】${it.title || ''}`];
   if (it.summary) lines.push(it.summary);
-  if (it.url) lines.push(it.url);
+  const url = it.url || `https://www.xiaoheihe.cn/app/bbs/link/${it.id}`;
+  if (url) lines.push(url);
   const text = lines.join('\n').slice(0, 3900);
   if (btn) btn.disabled = true;
   try {
@@ -914,6 +1060,11 @@ async function shareGameNews(idx, btn) {
     toast(e.message || '分享没成功', true);
     if (btn) btn.disabled = false;
   }
+}
+
+function shareGameItemById(id, btn) {
+  const it = gameItemById(id);
+  if (it) shareGameItem(it, btn);
 }
 
 function bindHomePull() {
@@ -987,7 +1138,6 @@ async function openRoom(id) {
     updateBadges();
     markRead(id);
     renderRooms();
-    setTimeout(() => $('#msg-input')?.focus(), 60);
   } catch (e) {
     $('#messages').innerHTML = `<div class="empty-box"><div class="em">😵</div><p>${esc(e.message)}</p></div>`;
   }
@@ -6313,9 +6463,497 @@ async function saveFridayCheckin() {
   }
 }
 
+/* ================= 实用应用：片库 + 科研小工具 ================= */
+const ATOMIC_WEIGHTS = {
+  H: 1.008, He: 4.0026, Li: 6.94, Be: 9.0122, B: 10.81, C: 12.011, N: 14.007, O: 15.999, F: 18.998, Ne: 20.18,
+  Na: 22.99, Mg: 24.305, Al: 26.982, Si: 28.085, P: 30.974, S: 32.06, Cl: 35.45, Ar: 39.948, K: 39.098, Ca: 40.078,
+  Sc: 44.956, Ti: 47.867, V: 50.942, Cr: 51.996, Mn: 54.938, Fe: 55.845, Co: 58.933, Ni: 58.693, Cu: 63.546, Zn: 65.38,
+  Ga: 69.723, Ge: 72.63, As: 74.922, Se: 78.971, Br: 79.904, Kr: 83.798, Rb: 85.468, Sr: 87.62, Y: 88.906, Zr: 91.224,
+  Nb: 92.906, Mo: 95.95, Tc: 98, Ru: 101.07, Rh: 102.906, Pd: 106.42, Ag: 107.868, Cd: 112.414, In: 114.818, Sn: 118.71,
+  Sb: 121.76, Te: 127.6, I: 126.904, Xe: 131.293, Cs: 132.905, Ba: 137.327, La: 138.905, Ce: 140.116, Pr: 140.908,
+  Nd: 144.242, Pm: 145, Sm: 150.36, Eu: 151.964, Gd: 157.25, Tb: 158.925, Dy: 162.5, Ho: 164.93, Er: 167.259,
+  Tm: 168.934, Yb: 173.045, Lu: 174.967, Hf: 178.49, Ta: 180.948, W: 183.84, Re: 186.207, Os: 190.23, Ir: 192.217,
+  Pt: 195.084, Au: 196.967, Hg: 200.592, Tl: 204.38, Pb: 207.2, Bi: 208.98, Th: 232.038, U: 238.029
+};
+const FARADAY = 96485.33212;
+const R_GAS = 8.314462618;
+
+function parseFormula(raw) {
+  const src = String(raw || '').replace(/\s+/g, '').replace(/[·•*]/g, '.').replace(/＋/g, '+');
+  if (!src) throw new Error('请输入分子式');
+  const segments = src.split('.');
+  const total = {};
+  for (const segRaw of segments) {
+    if (!segRaw) continue;
+    let seg = segRaw;
+    let segMul = 1;
+    const lm = /^(\d+(?:\.\d+)?)(?=[A-Z(\[])/.exec(seg);
+    if (lm) { segMul = Number(lm[1]); seg = seg.slice(lm[1].length); }
+    let i = 0;
+    function parseNumber() {
+      const st = i;
+      while (i < seg.length && /[0-9]/.test(seg[i])) i++;
+      return i > st ? Number(seg.slice(st, i)) : 1;
+    }
+    function parseGroup(closeCh) {
+      const counts = {};
+      while (i < seg.length && seg[i] !== closeCh) {
+        const ch = seg[i];
+        if (ch === '(' || ch === '[') {
+          i++;
+          const sub = parseGroup(ch === '(' ? ')' : ']');
+          if (i >= seg.length) throw new Error('括号没有配对');
+          i++;
+          const mult = parseNumber();
+          for (const [k, v] of Object.entries(sub)) counts[k] = (counts[k] || 0) + v * mult;
+        } else if (/[A-Z]/.test(ch)) {
+          let el = ch;
+          i++;
+          while (i < seg.length && /[a-z]/.test(seg[i])) { el += seg[i]; i++; }
+          if (!ATOMIC_WEIGHTS[el]) throw new Error(`不认识元素 ${el}`);
+          const n = parseNumber();
+          counts[el] = (counts[el] || 0) + n;
+        } else {
+          throw new Error(`分子式写法不对：${seg}`);
+        }
+      }
+      return counts;
+    }
+    const counts = parseGroup(null);
+    if (!Object.keys(counts).length) throw new Error('分子式是空的');
+    for (const [k, v] of Object.entries(counts)) total[k] = (total[k] || 0) + v * segMul;
+  }
+  let mw = 0;
+  for (const [el, n] of Object.entries(total)) mw += ATOMIC_WEIGHTS[el] * n;
+  return { mw, counts: total };
+}
+
+function fmtNum(v, digits = 4) {
+  if (!Number.isFinite(v)) return '—';
+  if (v === 0) return '0';
+  const abs = Math.abs(v);
+  if (abs >= 100) return v.toFixed(Math.min(2, digits));
+  if (abs >= 1) return v.toFixed(Math.min(3, digits));
+  return Number(v.toPrecision(digits)).toString();
+}
+
+const REAGENT_PRESETS = [
+  ['NaOH', 'NaOH'], ['KOH', 'KOH'], ['NaCl', 'NaCl'], ['KCl', 'KCl'],
+  ['ZnSO₄·7H₂O', 'ZnSO4.7H2O'], ['Zn(CF₃SO₃)₂', 'Zn(CF3SO3)2'], ['Zn(TFSI)₂', 'Zn(C2F6NO4S2)2'],
+  ['LiPF₆', 'LiPF6'], ['LiTFSI', 'LiC2F6NO4S2'], ['KI', 'KI'], ['I₂', 'I2'], ['K₂SO₄', 'K2SO4'],
+  ['K₂CO₃', 'K2CO3'], ['KHCO₃', 'KHCO3'], ['Na₂SO₄', 'Na2SO4'], ['Na₂CO₃', 'Na2CO3'], ['NaHCO₃', 'NaHCO3'],
+  ['HCl', 'HCl'], ['H₂SO₄', 'H2SO4'], ['HNO₃', 'HNO3'], ['乙醇', 'C2H5OH'], ['乙腈', 'C2H3N'],
+  ['DMF', 'HCON(CH3)2'], ['DMSO', '(CH3)2SO'], ['乙二醇', 'C2H6O2'], ['甘油', 'C3H8O3'],
+  ['葡萄糖', 'C6H12O6'], ['蔗糖', 'C12H22O11'], ['尿素', 'CO(NH2)2'], ['水', 'H2O']
+];
+
+const REF_ELECTRODES = [
+  { key: 'she', name: 'SHE 标准氢电极', v: 0 },
+  { key: 'sce', name: '饱和甘汞 SCE (饱和 KCl)', v: 0.2412 },
+  { key: 'agcl3', name: 'Ag/AgCl (3M KCl)', v: 0.209 },
+  { key: 'agclsat', name: 'Ag/AgCl (饱和 KCl)', v: 0.1976 },
+  { key: 'agcl1', name: 'Ag/AgCl (1M KCl)', v: 0.235 },
+  { key: 'hgo', name: 'Hg/HgO (1M KOH)', v: 0.098 },
+  { key: 'hgso4', name: 'Hg/Hg₂SO₄ (饱和 K₂SO₄)', v: 0.64 },
+  { key: 'cal1', name: '甘汞 (1M KCl)', v: 0.28 }
+];
+
+const TOOL_DEFS = [
+  { key: 'ref', icon: '⚗️', title: '参比电极换算', desc: 'vs SHE / RHE / 甘汞 / Ag/AgCl 互算' },
+  { key: 'solution', icon: '🧪', title: '溶液配制称量', desc: '输入浓度和体积，自动算摩尔质量与称多少克' },
+  { key: 'conc', icon: '💧', title: '浓度换算与稀释', desc: 'M / mM / μM / g·L⁻¹ 互转 + C₁V₁=C₂V₂' },
+  { key: 'capacity', icon: '🔋', title: '理论比容量', desc: '分子式 + 转移电子数 → mAh/g' },
+  { key: 'areal', icon: '📈', title: '面容量与倍率', desc: '载量、电流密度 → 面容量、C-rate、时长' }
+];
+
+function renderToolsView() {
+  const box = $('#view-tools');
+  if (!box) return;
+  box.innerHTML = `<div class="tools-page">
+    <div class="tools-hero">
+      <div class="tools-eyebrow">SHUWO TOOLBOX</div>
+      <h1>实用应用</h1>
+      <p>片库和科研小工具都搬进来了，全离线计算，手机上随时能用。</p>
+    </div>
+    <div class="tools-sec-title"><span>影音</span></div>
+    <button class="tool-card media" id="tool-open-media" type="button">
+      <span class="tool-ico">🎞️</span>
+      <span class="tool-main"><strong>片库</strong><small>看片、搜片、频道播放都在这</small></span>
+      <span class="tool-arrow">›</span>
+    </button>
+    <div class="tools-sec-title"><span>科研工具</span><small>点开就能算</small></div>
+    <div class="tools-grid">${TOOL_DEFS.map((t) => `<button class="tool-card" data-tool="${t.key}" type="button">
+      <span class="tool-ico">${t.icon}</span>
+      <span class="tool-main"><strong>${t.title}</strong><small>${t.desc}</small></span>
+      <span class="tool-arrow">›</span>
+    </button>`).join('')}</div>
+  </div>`;
+  $('#tool-open-media', box)?.addEventListener('click', () => {
+    state.mediaReturnTab = 'tools';
+    switchTab('media');
+  });
+  $$('[data-tool]', box).forEach((b) => b.addEventListener('click', () => openToolModal(b.dataset.tool)));
+}
+
+function openToolModal(key) {
+  if (key === 'ref') openRefTool();
+  else if (key === 'solution') openSolutionTool();
+  else if (key === 'conc') openConcTool();
+  else if (key === 'capacity') openCapacityTool();
+  else if (key === 'areal') openArealTool();
+}
+
+function openRefTool() {
+  openModal(`${modalHead('⚗️ 参比电极换算')}<div class="modal-body tool-body">
+    <div class="tool-grid2">
+      <div class="field"><label>你的电位读数 E (V)</label><input class="input" id="ref-e" type="number" step="any" inputmode="decimal" value="0"></div>
+      <div class="field"><label>相对哪个参比电极</label><select class="input" id="ref-from">
+        <option value="rhe">vs RHE（可逆氢电极）</option>${REF_ELECTRODES.map((r) => `<option value="${r.key}">vs ${r.name}</option>`).join('')}
+      </select></div>
+      <div class="field"><label>电解液 pH</label><input class="input" id="ref-ph" type="number" step="any" inputmode="decimal" value="0"></div>
+      <div class="field"><label>温度 (°C)</label><input class="input" id="ref-temp" type="number" step="any" inputmode="decimal" value="25"></div>
+    </div>
+    <div class="tool-result" id="ref-out"></div>
+    <div class="tool-note">E<sub>SHE</sub> = E<sub>测量</sub> + E<sub>参比</sub>；E<sub>RHE</sub> = E<sub>SHE</sub> + 2.303RT/F × pH。参比电位取 25°C 常见值，换温度时只修正 RHE 斜率。</div>
+  </div>`, { cls: 'tool-modal' });
+  const calc = () => {
+    const e = Number($('#ref-e')?.value);
+    const ph = Number($('#ref-ph')?.value) || 0;
+    const tc = Number($('#ref-temp')?.value);
+    const tK = (Number.isFinite(tc) ? tc : 25) + 273.15;
+    const slope = 2.302585092994046 * R_GAS * tK / FARADAY;
+    const eSHE = e + refOffset($('#ref-from')?.value, ph, slope);
+    const eRHE = eSHE + slope * ph;
+    const out = $('#ref-out');
+    if (!out) return;
+    if (!Number.isFinite(e)) { out.innerHTML = '<div class="tool-hint">先填一个电位读数</div>'; return; }
+    const rows = REF_ELECTRODES.filter((r) => r.key !== 'she').map((r) => `<div class="tr-row"><span>vs ${esc(r.name)}</span><strong>${fmtNum(eSHE - r.v, 4)} V</strong></div>`).join('');
+    out.innerHTML = `<div class="tool-result-main"><span>E vs RHE</span><strong>${fmtNum(eRHE, 4)} V</strong></div>
+      <div class="tool-result-sub"><span>E vs SHE</span><strong>${fmtNum(eSHE, 4)} V</strong><span class="tool-chip">斜率 ${fmtNum(slope, 4)} V/pH · ${fmtNum(tK, 1)} K</span></div>
+      <div class="tr-list">${rows}</div>`;
+  };
+  ['#ref-e', '#ref-from', '#ref-ph', '#ref-temp'].forEach((sel) => {
+    const el = $(sel, $('#modal-root'));
+    el?.addEventListener('input', calc);
+    el?.addEventListener('change', calc);
+  });
+  calc();
+}
+
+function refOffset(key, ph, slope) {
+  if (key === 'rhe') return -slope * ph;
+  const r = REF_ELECTRODES.find((x) => x.key === key);
+  return r ? r.v : 0;
+}
+
+function openSolutionTool() {
+  openModal(`${modalHead('🧪 溶液配制称量')}<div class="modal-body tool-body">
+    <div class="field"><label>常用试剂（点选自动填分子式）</label><select class="input" id="sol-preset">
+      <option value="">— 选一个常用试剂 —</option>${REAGENT_PRESETS.map((r, i) => `<option value="${i}">${esc(r[0])} · ${esc(r[1])}</option>`).join('')}
+    </select></div>
+    <div class="field"><label>分子式（支持括号、结晶水，如 ZnSO4·7H2O 写成 ZnSO4.7H2O）</label>
+      <input class="input" id="sol-formula" type="text" value="NaOH" autocapitalize="off" autocomplete="off" spellcheck="false">
+      <div class="tool-inline" id="sol-mw-info"></div>
+    </div>
+    <div class="tool-grid2">
+      <div class="field"><label>目标浓度</label><div class="tool-input-row"><input class="input" id="sol-c" type="number" step="any" inputmode="decimal" value="1"><select class="input" id="sol-cunit"><option value="M">M (mol/L)</option><option value="mM">mM</option><option value="uM">μM</option></select></div></div>
+      <div class="field"><label>定容体积 (mL)</label><input class="input" id="sol-v" type="number" step="any" inputmode="decimal" value="100"></div>
+      <div class="field"><label>纯度 (%)</label><input class="input" id="sol-purity" type="number" step="any" inputmode="decimal" value="100"></div>
+    </div>
+    <div class="tool-result" id="sol-out"></div>
+    <div class="tool-note">称量质量 = C(mol/L) × V(L) × 摩尔质量 ÷ 纯度。默认水溶液，定容到刻度线。</div>
+  </div>`, { cls: 'tool-modal' });
+  const recalc = () => {
+    const f = $('#sol-formula')?.value || '';
+    const info = $('#sol-mw-info');
+    let mw = NaN;
+    try {
+      const p = parseFormula(f);
+      mw = p.mw;
+      info.innerHTML = `摩尔质量 <strong>${mw.toFixed(3)} g/mol</strong>`;
+    } catch (e) {
+      info.innerHTML = `<span class="tool-err">${esc(e.message)}</span>`;
+    }
+    const c = Number($('#sol-c')?.value);
+    const unit = $('#sol-cunit')?.value || 'M';
+    const v = Number($('#sol-v')?.value);
+    const purity = Number($('#sol-purity')?.value);
+    const factor = unit === 'M' ? 1 : unit === 'mM' ? 1e-3 : 1e-6;
+    const out = $('#sol-out');
+    if (!out) return;
+    if (!Number.isFinite(mw)) { out.innerHTML = '<div class="tool-hint">先填对分子式，自动算摩尔质量</div>'; return; }
+    if (!Number.isFinite(c) || !Number.isFinite(v) || c <= 0 || v <= 0) { out.innerHTML = '<div class="tool-hint">浓度和体积都要大于 0</div>'; return; }
+    if (!Number.isFinite(purity) || purity <= 0 || purity > 100) { out.innerHTML = '<div class="tool-hint">纯度填 0–100 之间</div>'; return; }
+    const pure = c * factor * (v / 1000) * mw;
+    const weigh = pure / (purity / 100);
+    out.innerHTML = `<div class="tool-result-main"><span>需要称取</span><strong>${fmtNum(weigh, 5)} g</strong></div>
+      <div class="tool-result-sub"><span>≈ ${fmtNum(weigh * 1000, 5)} mg</span><span class="tool-chip">${esc(f)} · MW ${mw.toFixed(2)}</span>${purity < 100 ? `<span class="tool-chip">已按 ${purity}% 纯度折算</span>` : ''}</div>
+      <div class="tool-tip">称取 <strong>${fmtNum(weigh, 5)} g</strong>，加少量溶剂溶解，再定容到 <strong>${fmtNum(v, 4)} mL</strong>，得到 ${fmtNum(c, 4)} ${unit} 溶液。</div>`;
+  };
+  $('#sol-preset')?.addEventListener('change', (e) => {
+    const idx = e.target.value;
+    if (idx === '') return;
+    const r = REAGENT_PRESETS[Number(idx)];
+    if (r) { $('#sol-formula').value = r[1]; recalc(); }
+  });
+  ['#sol-formula', '#sol-c', '#sol-cunit', '#sol-v', '#sol-purity'].forEach((sel) => {
+    const el = $(sel, $('#modal-root'));
+    el?.addEventListener('input', recalc);
+    el?.addEventListener('change', recalc);
+  });
+  recalc();
+}
+
+function openConcTool() {
+  openModal(`${modalHead('💧 浓度换算与稀释')}<div class="modal-body tool-body">
+    <div class="field"><label>按分子式自动取摩尔质量（也可以直接填 MW）</label>
+      <input class="input" id="conc-formula" type="text" value="NaCl" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="分子式，如 KCl / H2SO4">
+      <div class="tool-inline" id="conc-mw-info"></div>
+    </div>
+    <div class="tool-sub-title">浓度单位互转</div>
+    <div class="tool-grid3">
+      <div class="field"><label>浓度值</label><input class="input" id="conc-val" type="number" step="any" inputmode="decimal" value="1"></div>
+      <div class="field"><label>单位</label><select class="input" id="conc-unit"><option value="M">M (mol/L)</option><option value="mM">mM</option><option value="uM">μM</option><option value="gL">g/L</option><option value="mgmL">mg/mL</option><option value="wt">wt%（质量分数）</option></select></div>
+      <div class="field"><label>密度 (g/mL，wt% 用)</label><input class="input" id="conc-density" type="number" step="any" inputmode="decimal" value="1"></div>
+    </div>
+    <div class="tool-result" id="conc-out"></div>
+    <div class="tool-sub-title">稀释计算 C₁V₁ = C₂V₂</div>
+    <div class="tool-grid3">
+      <div class="field"><label>母液浓度 C₁</label><input class="input" id="dil-c1" type="number" step="any" inputmode="decimal" value="1"></div>
+      <div class="field"><label>目标浓度 C₂</label><input class="input" id="dil-c2" type="number" step="any" inputmode="decimal" value="0.1"></div>
+      <div class="field"><label>目标体积 V₂ (mL)</label><input class="input" id="dil-v2" type="number" step="any" inputmode="decimal" value="100"></div>
+    </div>
+    <div class="tool-result" id="dil-out"></div>
+    <div class="tool-note">wt% 换算：M = 1000 × 密度 × (wt%/100) ÷ MW。稀释默认 C₁、C₂ 同单位。</div>
+  </div>`, { cls: 'tool-modal' });
+  let currentMw = NaN;
+  const calc = () => {
+    const f = $('#conc-formula')?.value || '';
+    const info = $('#conc-mw-info');
+    try {
+      currentMw = parseFormula(f).mw;
+      info.innerHTML = `摩尔质量 <strong>${currentMw.toFixed(3)} g/mol</strong>`;
+    } catch (e) {
+      currentMw = NaN;
+      info.innerHTML = `<span class="tool-err">${esc(e.message)}</span>`;
+    }
+    const val = Number($('#conc-val')?.value);
+    const unit = $('#conc-unit')?.value || 'M';
+    const density = Number($('#conc-density')?.value);
+    const out = $('#conc-out');
+    if (out) {
+      if (!Number.isFinite(val) || val < 0) out.innerHTML = '<div class="tool-hint">填一个浓度值</div>';
+      else {
+        let M = NaN;
+        if (unit === 'M') M = val;
+        else if (unit === 'mM') M = val * 1e-3;
+        else if (unit === 'uM') M = val * 1e-6;
+        else if (unit === 'gL') M = Number.isFinite(currentMw) ? val / currentMw : NaN;
+        else if (unit === 'mgmL') M = Number.isFinite(currentMw) ? val / currentMw : NaN;
+        else if (unit === 'wt') M = Number.isFinite(currentMw) && Number.isFinite(density) ? 1000 * density * (val / 100) / currentMw : NaN;
+        if (!Number.isFinite(M)) out.innerHTML = '<div class="tool-hint">这个单位需要正确的分子式和密度</div>';
+        else {
+          const gL = M * currentMw;
+          out.innerHTML = `<div class="tr-list">
+            <div class="tr-row"><span>M (mol/L)</span><strong>${fmtNum(M, 5)}</strong></div>
+            <div class="tr-row"><span>mM</span><strong>${fmtNum(M * 1000, 5)}</strong></div>
+            <div class="tr-row"><span>μM</span><strong>${fmtNum(M * 1e6, 5)}</strong></div>
+            <div class="tr-row"><span>g/L</span><strong>${fmtNum(gL, 5)}</strong></div>
+            <div class="tr-row"><span>mg/mL</span><strong>${fmtNum(gL, 5)}</strong></div>
+          </div>`;
+        }
+      }
+    }
+    const c1 = Number($('#dil-c1')?.value), c2 = Number($('#dil-c2')?.value), v2 = Number($('#dil-v2')?.value);
+    const dil = $('#dil-out');
+    if (dil) {
+      if (![c1, c2, v2].every(Number.isFinite) || c1 <= 0 || c2 < 0 || v2 <= 0) dil.innerHTML = '<div class="tool-hint">C₁、V₂ 要大于 0，C₂ 不能小于 0</div>';
+      else if (c2 > c1) dil.innerHTML = '<div class="tool-hint">目标浓度比母液还浓，不能靠稀释得到</div>';
+      else {
+        const v1 = c2 * v2 / c1;
+        dil.innerHTML = `<div class="tool-result-main"><span>取母液体积 V₁</span><strong>${fmtNum(v1, 5)} mL</strong></div>
+          <div class="tool-tip">取 <strong>${fmtNum(v1, 5)} mL</strong> 母液（${fmtNum(c1, 4)}），加溶剂稀释并定容到 <strong>${fmtNum(v2, 4)} mL</strong>，得到 ${fmtNum(c2, 4)} 溶液。</div>`;
+      }
+    }
+  };
+  ['#conc-formula', '#conc-val', '#conc-unit', '#conc-density', '#dil-c1', '#dil-c2', '#dil-v2'].forEach((sel) => {
+    const el = $(sel, $('#modal-root'));
+    el?.addEventListener('input', calc);
+    el?.addEventListener('change', calc);
+  });
+  calc();
+}
+
+function openCapacityTool() {
+  openModal(`${modalHead('🔋 理论比容量')}<div class="modal-body tool-body">
+    <div class="field"><label>活性材料分子式</label>
+      <input class="input" id="cap-formula" type="text" value="LiFePO4" autocapitalize="off" autocomplete="off" spellcheck="false">
+      <div class="tool-inline" id="cap-info"></div>
+    </div>
+    <div class="field"><label>每摩尔转移电子数 n</label><input class="input" id="cap-n" type="number" step="any" inputmode="decimal" value="1"></div>
+    <div class="tool-result" id="cap-out"></div>
+    <div class="tool-note">Q (mAh/g) = n × F ÷ (3.6 × MW)，F = 96485.33212 C/mol，只算理论值，不含导电剂和粘结剂。</div>
+  </div>`, { cls: 'tool-modal' });
+  const calc = () => {
+    const f = $('#cap-formula')?.value || '', info = $('#cap-info'), out = $('#cap-out');
+    let mw;
+    try {
+      const p = parseFormula(f); mw = p.mw;
+      info.innerHTML = `摩尔质量 <strong>${mw.toFixed(3)} g/mol</strong> · 每 mol 含 ${Object.entries(p.counts).map(([k, v]) => `${k}${v}`).join(' ')}`;
+    } catch (e) {
+      info.innerHTML = `<span class="tool-err">${esc(e.message)}</span>`;
+      out.innerHTML = '<div class="tool-hint">先填对分子式</div>';
+      return;
+    }
+    const n = Number($('#cap-n')?.value);
+    if (!Number.isFinite(n) || n <= 0) { out.innerHTML = '<div class="tool-hint">转移电子数 n 要大于 0</div>'; return; }
+    const q = n * FARADAY / (3.6 * mw);
+    out.innerHTML = `<div class="tool-result-main"><span>理论比容量</span><strong>${fmtNum(q, 4)} mAh/g</strong></div>
+      <div class="tool-result-sub"><span>分子式 ${esc(f)}</span><span class="tool-chip">n = ${fmtNum(n, 3)}</span><span class="tool-chip">MW = ${mw.toFixed(2)}</span></div>`;
+  };
+  ['#cap-formula', '#cap-n'].forEach((sel) => {
+    const el = $(sel, $('#modal-root'));
+    el?.addEventListener('input', calc);
+    el?.addEventListener('change', calc);
+  });
+  calc();
+}
+
+function openArealTool() {
+  openModal(`${modalHead('📈 面容量与倍率')}<div class="modal-body tool-body">
+    <div class="tool-grid2">
+      <div class="field"><label>活性物质载量 (mg/cm²)</label><input class="input" id="ar-load" type="number" step="any" inputmode="decimal" value="2"></div>
+      <div class="field"><label>比容量 (mAh/g)</label><input class="input" id="ar-spec" type="number" step="any" inputmode="decimal" value="300"></div>
+      <div class="field"><label>电流密度 (mA/cm²)</label><input class="input" id="ar-cur" type="number" step="any" inputmode="decimal" value="0.5"></div>
+      <div class="field"><label>若按理论比容量自动带入</label><button class="btn ghost sm block" id="ar-from-cap" type="button">打开理论比容量算一个</button></div>
+    </div>
+    <div class="tool-result" id="ar-out"></div>
+    <div class="tool-note">面容量 = 载量(mg/cm²) ÷ 1000 × 比容量(mAh/g)；C-rate = 电流密度 ÷ 面容量；理论满充放时长 = 1 ÷ C-rate。</div>
+  </div>`, { cls: 'tool-modal' });
+  const calc = () => {
+    const load = Number($('#ar-load')?.value), spec = Number($('#ar-spec')?.value), cur = Number($('#ar-cur')?.value);
+    const out = $('#ar-out');
+    if (![load, spec].every(Number.isFinite) || load <= 0 || spec <= 0) { out.innerHTML = '<div class="tool-hint">载量和比容量都要大于 0</div>'; return; }
+    const areal = load / 1000 * spec;
+    if (!Number.isFinite(cur) || cur <= 0) {
+      out.innerHTML = `<div class="tool-result-main"><span>面容量</span><strong>${fmtNum(areal, 4)} mAh/cm²</strong></div><div class="tool-hint">填电流密度后才会算 C-rate 和时长</div>`;
+      return;
+    }
+    const cRate = cur / areal;
+    const hours = areal / cur;
+    out.innerHTML = `<div class="tool-result-main"><span>面容量</span><strong>${fmtNum(areal, 4)} mAh/cm²</strong></div>
+      <div class="tool-result-sub"><span>C-rate ≈ ${fmtNum(cRate, 3)} C</span><span class="tool-chip">满充放约 ${fmtNum(hours, 3)} h</span><span class="tool-chip">≈ ${fmtNum(hours * 60, 1)} min</span></div>`;
+  };
+  ['#ar-load', '#ar-spec', '#ar-cur'].forEach((sel) => {
+    const el = $(sel, $('#modal-root'));
+    el?.addEventListener('input', calc);
+    el?.addEventListener('change', calc);
+  });
+  $('#ar-from-cap')?.addEventListener('click', () => openCapacityTool());
+  calc();
+}
+
+/* ================= 功能意见 ================= */
+function updateFeedbackBadge(count) {
+  if (typeof count === 'number' && Number.isFinite(count)) state.feedbackCount = Math.max(0, count);
+  const el = $('#feedback-count');
+  if (!el) return;
+  const n = state.feedbackCount;
+  el.textContent = n > 99 ? '99+' : String(n);
+  el.classList.toggle('has', n > 0);
+}
+
+function feedbackItemsHtml() {
+  const items = state.feedbackItems || [];
+  if (!items.length) return '<div class="fb-empty">还没有人提建议，来抢第一条。</div>';
+  return items.map((it) => `<div class="fb-item">
+    ${avatarHtml(it.user || {}, 'sm')}
+    <div class="fb-main">
+      <div class="fb-top"><strong>${esc(it.user?.nickname || '盒友')}</strong><span>${fmtRel(it.createdAt)}</span></div>
+      <div class="fb-text">${esc(it.text || '')}</div>
+    </div>
+  </div>`).join('');
+}
+
+function updateFeedbackModalDom() {
+  const root = $('#modal-root');
+  if (!root || !root.querySelector('.fb-modal')) return;
+  const list = $('#feedback-list', root);
+  if (list) list.innerHTML = feedbackItemsHtml();
+  const total = $('#fb-total', root);
+  if (total) total.textContent = `${state.feedbackCount} 条建议`;
+}
+
+async function loadFeedback() {
+  try {
+    const d = await api('/feedback');
+    state.feedbackItems = Array.isArray(d.items) ? d.items : [];
+    state.feedbackLoaded = true;
+    updateFeedbackBadge(Number(d.count) || state.feedbackItems.length);
+    updateFeedbackModalDom();
+  } catch {}
+  return state.feedbackItems;
+}
+
+async function refreshFeedbackModal() {
+  const list = $('#feedback-list');
+  if (list && !state.feedbackLoaded) list.innerHTML = '<div class="fb-empty">正在加载建议…</div>';
+  await loadFeedback();
+}
+
+function openFeedbackModal() {
+  state.feedbackLoaded = false;
+  openModal(`${modalHead('💡 功能意见')}<div class="modal-body fb-body">
+    <div class="fb-intro">想让鼠窝加什么、改什么，写下来。所有人提交的建议大家都看得见，同步到群里。</div>
+    <div class="fb-compose">
+      <textarea class="input" id="fb-input" rows="3" maxlength="500" placeholder="比如：加个电池循环数据处理，或者改一下某个界面的操作…"></textarea>
+      <div class="fb-compose-foot">
+        <span class="fb-len" id="fb-len">0/500</span>
+        <button class="btn sm" id="fb-submit" type="button">提交建议</button>
+      </div>
+    </div>
+    <div class="fb-list-head"><strong>大家提的建议</strong><span id="fb-total">${state.feedbackCount} 条建议</span></div>
+    <div class="fb-list" id="feedback-list"><div class="fb-empty">正在加载建议…</div></div>
+  </div>`, { cls: 'fb-modal' });
+  const root = $('#modal-root');
+  const ta = $('#fb-input', root);
+  ta?.addEventListener('input', () => {
+    const len = $('#fb-len', root);
+    if (len) len.textContent = `${(ta.value || '').length}/500`;
+  });
+  const submit = async () => {
+    if (state.feedbackSending) return;
+    const text = (ta?.value || '').trim();
+    if (!text) { toast('先写点建议再发', true); ta?.focus(); return; }
+    if (text.length > 500) { toast('建议最多 500 字', true); return; }
+    state.feedbackSending = true;
+    const btn = $('#fb-submit', root);
+    if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+    try {
+      const d = await api('/feedback', { method: 'POST', body: { text } });
+      if (ta) ta.value = '';
+      const len = $('#fb-len', root);
+      if (len) len.textContent = '0/500';
+      if (d.item) {
+        state.feedbackItems = [d.item, ...(state.feedbackItems || []).filter((x) => x.clientId !== d.item.clientId)];
+      }
+      state.feedbackLoaded = true;
+      updateFeedbackBadge(Number(d.count) || state.feedbackItems.length);
+      updateFeedbackModalDom();
+      toast(d.syncError ? `已保存本机，同步没成功：${d.syncError}` : '建议已提交，大家都看得见');
+    } catch (e) {
+      toast(e.message || '提交失败，稍后再试', true);
+    }
+    state.feedbackSending = false;
+    if (btn) { btn.disabled = false; btn.textContent = '提交建议'; }
+  };
+  $('#fb-submit', root)?.addEventListener('click', submit);
+  refreshFeedbackModal();
+}
+
 /* ================= Tab 切换 & 事件绑定 ================= */
 function switchTab(tab) {
-  if (!['chats', 'video', 'media', 'digest', 'me'].includes(tab)) tab = 'chats';
+  if (!['chats', 'video', 'tools', 'media', 'digest', 'me'].includes(tab)) tab = 'chats';
   const prevTab = state.tab;
   if (tab === 'media' && prevTab !== 'media') state.mediaReturnTab = prevTab || 'me';
   state.tab = tab;
@@ -6326,6 +6964,7 @@ function switchTab(tab) {
     renderVideoView();
     if (!state.biliAccountLoaded) loadBiliAccount().catch(() => {});
   }
+  if (tab === 'tools') renderToolsView();
   if (tab === 'media') renderMediaView();
   if (tab === 'digest') {
     renderDigest();
@@ -6355,24 +6994,9 @@ function openGroupChat() {
   else loadRooms().then(enter).catch(() => toast('群聊加载失败，稍后再试', true));
 }
 
-function openHomePlusSheet() {
-  openSheet('快捷入口', [
-    {
-      icon: '🎞️',
-      title: '片库',
-      sub: '夜色片库 · 点击进入',
-      onClick: () => {
-        state.mediaReturnTab = 'chats';
-        switchTab('media');
-      }
-    }
-  ]);
-}
-
 function bindGlobal() {
   $$('.nav-btn[data-tab]').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-  $$('.nav-btn[data-action="open-group"]').forEach((b) => b.addEventListener('click', openGroupChat));
-  $('#btn-home-plus')?.addEventListener('click', openHomePlusSheet);
+  $('#btn-home-feedback')?.addEventListener('click', openFeedbackModal);
   $('#btn-plus')?.addEventListener('click', () => {
     openSheet('分享点什么', [
       { icon: '🎬', title: '分享 B 站视频', sub: '贴链接 / BV 号，或者直接搜', onClick: openShareVideoSheet },

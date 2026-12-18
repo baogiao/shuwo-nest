@@ -159,6 +159,22 @@ try {
   const updDenied = await req('POST', '/update/invite-bot', { token: token2 });
   ok(updDenied.status === 403, '普通成员不能拉更新助手');
 
+  // 小黑盒热榜详情参数校验（不依赖外网）
+  const badGame = await req('GET', '/game/detail/abc', { token });
+  ok(badGame.status === 400, '热榜详情非法 ID 被拒');
+
+  // 功能意见：提交、校验、大家互相可见、数量
+  const fbEmpty = await req('POST', '/feedback', { token, body: { text: '   ' } });
+  ok(fbEmpty.status === 400, '空建议被拒');
+  const fbLong = await req('POST', '/feedback', { token, body: { text: 'a'.repeat(501) } });
+  ok(fbLong.status === 400, '超长建议被拒');
+  const fb1 = await req('POST', '/feedback', { token, body: { text: '加一个电池循环数据处理工具' } });
+  ok(fb1.status === 200 && fb1.data.count === 1 && fb1.data.item.user.username === 'gby', '提交第一条功能意见');
+  const fb2 = await req('POST', '/feedback', { token: token2, body: { text: '群聊消息支持引用回复' } });
+  ok(fb2.status === 200 && fb2.data.count === 2, '提交第二条功能意见');
+  const fbList = await req('GET', '/feedback', { token: token2 });
+  ok(fbList.status === 200 && fbList.data.count === 2 && fbList.data.items.length === 2 && fbList.data.items[0].text === '群聊消息支持引用回复', '功能意见大家互相可见且按最新排序');
+
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
   ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');

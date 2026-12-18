@@ -151,6 +151,9 @@ export function initWS(server) {
   bus.on('friday:update', (payload) => {
     broadcastAll({ type: 'friday:update', ...payload });
   });
+  bus.on('feedback:update', (payload) => {
+    broadcastAll({ type: 'feedback:update', count: payload.count, item: payload.item || null });
+  });
 }
 
 export function closeWS() {

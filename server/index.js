@@ -19,6 +19,7 @@ const home = await import('./home.js');
 const game = await import('./game.js');
 const hardwareMod = await import('./hardware.js');
 const translateMod = await import('./translate.js');
+const feedbackMod = await import('./feedback.js');
 const { bus } = await import('./bus.js');
 const { FIXED_INVITES, findFixedInvite, normalizeInviteCode } = await import('./fixed-invites.js');
 const matrixMod = await import('./matrix.js');
@@ -1051,6 +1052,47 @@ app.get(
   auth,
   wrap(async (req, res) => {
     res.json(await game.getGameData({ force: req.query.refresh === '1' }));
+  })
+);
+
+app.get(
+  '/api/game/detail/:id',
+  auth,
+  wrap(async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^\d{4,20}$/.test(id)) return res.status(400).json({ error: '帖子 ID 不对' });
+    try {
+      res.json(await game.getGameDetail(id, { force: req.query.refresh === '1' }));
+    } catch (e) {
+      res.status(502).json({ error: e.message || '小黑盒详情暂时拉取失败' });
+    }
+  })
+);
+
+// ---------- 功能意见（大家都能看见；Matrix 房间同步） ----------
+app.get('/api/feedback', auth, (req, res) => {
+  res.json({ items: feedbackMod.listFeedback(), count: feedbackMod.countFeedback() });
+});
+
+app.post(
+  '/api/feedback',
+  auth,
+  wrap(async (req, res) => {
+    const text = String(req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ error: '写点建议再发' });
+    if (text.length > 500) return res.status(400).json({ error: '建议最多 500 字' });
+    const clientId = `fb-${Date.now()}-${randomId(8)}`;
+    const { item } = feedbackMod.createFeedback(req.user, text, clientId);
+    const count = feedbackMod.countFeedback();
+    bus.emit('feedback:update', { count, item });
+    let syncError = null;
+    try {
+      const r = await matrixMod.pushFeedback(req.user, item);
+      if (r?.error) syncError = r.error;
+    } catch (e) {
+      syncError = '同步失败，意见已保存在本机';
+    }
+    res.json(syncError ? { item, count, syncError } : { item, count });
   })
 );
 

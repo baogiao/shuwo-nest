@@ -36,9 +36,9 @@
           <svg viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3.5"/><path d="M10 9l5 3-5 3z"/></svg>
           <span>视频</span>
         </button>
-        <button class="nav-btn" data-action="open-group">
-          <svg viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L4 20.5l1.5-4.5A8.5 8.5 0 1 1 21 11.5z"/><path d="M8 11.5h.01M12 11.5h.01M16 11.5h.01"/></svg>
-          <span>群聊</span>
+        <button class="nav-btn" data-tab="tools">
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>
+          <span>实用应用</span>
         </button>
         <button class="nav-btn" data-tab="digest">
           <svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v13a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 18.5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
@@ -64,8 +64,10 @@
                 <h1>首页</h1>
                 <p id="online-summary">窝里安静得很</p>
               </div>
-              <button class="icon-btn" id="btn-home-plus" title="片库" aria-label="打开片库">
-                <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              <button class="feedback-entry" id="btn-home-feedback" type="button" title="功能意见" aria-label="功能意见">
+                <svg viewBox="0 0 24 24"><path d="M4 5.5h16v10.5H9.2L4 20V5.5z"/><path d="M8 9.5h8M8 12.8h5"/></svg>
+                <span>功能意见</span>
+                <em id="feedback-count">0</em>
               </button>
             </header>
             <div class="home-scroll" id="home-scroll">
@@ -116,6 +118,7 @@
       </section>
 
       <section class="view" id="view-video"></section>
+      <section class="view" id="view-tools"></section>
       <section class="view" id="view-media"></section>
       <section class="view" id="view-digest"></section>
       <section class="view" id="view-me"></section>
@@ -130,9 +133,9 @@
         <svg viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3.5"/><path d="M10 9l5 3-5 3z"/></svg>
         <span>视频</span>
       </button>
-      <button class="nav-btn" data-action="open-group">
-        <svg viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L4 20.5l1.5-4.5A8.5 8.5 0 1 1 21 11.5z"/><path d="M8 11.5h.01M12 11.5h.01M16 11.5h.01"/></svg>
-        <span>群聊</span>
+      <button class="nav-btn" data-tab="tools">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>
+        <span>实用应用</span>
       </button>
       <button class="nav-btn" data-tab="digest">
         <svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v13a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 18.5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
