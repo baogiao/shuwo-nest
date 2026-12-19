@@ -177,23 +177,23 @@ docker compose up -d --build
 
 ```bash
 # 1. 改 public/app.js 顶部版本号
-#    APP_VERSION = '3.3.8'
-#    APP_VERSION_CODE = 24   ← 必须比线上大
+#    APP_VERSION = '3.3.9'
+#    APP_VERSION_CODE = 26   ← 必须比线上大
 # 2. 提交并打 tag
-git commit -am "Release v3.3.8"
-git tag v3.3.8
-git push origin main v3.3.7
+git commit -am "Release v3.3.9"
+git tag v3.3.9
+git push origin main v3.3.9
 ```
 
-之后 Actions 自动：`Release Android APK` → GitHub Release 附带 `Nest-v3.3.8.apk` 与 `latest.json` → `ota-publish`（若配了凭据）把 `latest.json` 发到同步房间。用户在 App 里打开「我的」看到「发现新版本」即可下载安装。
+之后 Actions 自动：`Release Android APK` → GitHub Release 附带 `Nest-v3.3.9.apk` 与 `latest.json` → `ota-publish`（若配了凭据）把 `latest.json` 发到同步房间。用户在 App 里打开「我的」看到「发现新版本」即可下载安装。
 
-手动补推 / 重推：Actions → `Publish OTA update (manual)` → Run workflow，填已发布的 tag（如 `v3.3.8`）。
+手动补推 / 重推：Actions → `Publish OTA update (manual)` → Run workflow，填已发布的 tag（如 `v3.3.9`）。
 
 本地手动生成清单：
 
 ```bash
-node scripts/make-update-manifest.mjs --apk dist/Nest-v3.3.8.apk \
-  --apk-url https://github.com/<owner>/<repo>/releases/download/v3.3.7/Nest-v3.3.8.apk \
+node scripts/make-update-manifest.mjs --apk dist/Nest-v3.3.9.apk \
+  --apk-url https://github.com/<owner>/<repo>/releases/download/v3.3.9/Nest-v3.3.9.apk \
   --changelog "更新说明" --out latest.json
 ```
 

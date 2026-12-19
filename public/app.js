@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.3.8';
-const APP_VERSION_CODE = 25;
+const APP_VERSION = '3.3.9';
+const APP_VERSION_CODE = 26;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -118,6 +118,11 @@ const state = {
   updateInfo: null,
   updateSig: '',
   updatePollTimer: null,
+  updateDl: null,
+  updateDlTimer: null,
+  updateDlSample: null,
+  updateDlSpeed: '',
+  nativeApp: null,
   matrixBusy: false,
   biliAccount: null,
   biliAccountLoaded: false,
@@ -355,6 +360,8 @@ async function boot() {
 async function enterApp() {
   $('#auth').classList.add('hidden');
   $('#app').classList.remove('hidden');
+  readNativeAppVersion();
+  startUpdateDownloadWatch();
   renderSideUser();
   await loadRooms();
   loadHome().catch(() => {});
@@ -3067,35 +3074,155 @@ function openItemModal(it) {
 }
 
 /* ================= 云端更新 ================= */
-function fmtBytes(n) {
-  const b = Number(n) || 0;
-  if (!b) return '';
+function readNativeAppVersion() {
+  try {
+    const bridge = window.NestUpdate;
+    if (bridge && typeof bridge.getAppVersion === 'function') {
+      const raw = bridge.getAppVersion();
+      if (raw) {
+        const d = JSON.parse(raw);
+        if (d && Number(d.versionCode) > 0) {
+          state.nativeApp = { versionName: String(d.versionName || ''), versionCode: Number(d.versionCode) };
+        }
+      }
+    }
+  } catch {}
+  return state.nativeApp;
+}
+
+function currentVersionInfo() {
+  const n = state.nativeApp;
+  if (n && Number(n.versionCode) > 0) {
+    return { version: n.versionName || APP_VERSION, code: Number(n.versionCode) };
+  }
+  return { version: APP_VERSION, code: APP_VERSION_CODE };
+}
+
+function currentVersionCode() {
+  return currentVersionInfo().code;
+}
+
+function fmtByteSize(n) {
+  const b = Math.max(0, Number(n) || 0);
+  if (b >= 1024 * 1024 * 1024) return `${(b / 1024 / 1024 / 1024).toFixed(2)} GB`;
   if (b >= 1024 * 1024) return `${(b / 1024 / 1024).toFixed(1)} MB`;
   if (b >= 1024) return `${Math.round(b / 1024)} KB`;
-  return `${b} B`;
+  return `${Math.round(b)} B`;
+}
+
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  return b ? fmtByteSize(b) : '';
+}
+
+function updateDlActive(st) {
+  return !!st && (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'installing');
+}
+
+function updateDlPercent(st) {
+  const total = Number(st.total) || Number(state.updateInfo?.latest?.size) || 0;
+  const downloaded = Number(st.downloaded) || 0;
+  if (st.phase === 'verifying' || st.phase === 'installing') return 100;
+  if (st.percent !== null && st.percent !== undefined && Number.isFinite(Number(st.percent))) {
+    return Math.max(0, Math.min(100, Math.round(Number(st.percent))));
+  }
+  if (total > 0) return Math.max(0, Math.min(100, Math.floor(downloaded * 100 / total)));
+  return 0;
+}
+
+function updateProgressHtml(st) {
+  if (!st || !st.phase || st.phase === 'idle' || st.hasState === false) return '';
+  const total = Number(st.total) || Number(state.updateInfo?.latest?.size) || 0;
+  const downloaded = Number(st.downloaded) || 0;
+  const pct = updateDlPercent(st);
+  const versionName = st.versionName || state.updateInfo?.latest?.versionName || '';
+  const vLabel = versionName ? `v${esc(versionName)}` : '';
+  const totalText = total > 0 ? `${fmtByteSize(downloaded)} / ${fmtByteSize(total)}` : (downloaded > 0 ? fmtByteSize(downloaded) : '');
+  let label = '';
+  let note = '';
+  let noteHtml = '';
+  let actions = '';
+  let cls = '';
+  let showPct = false;
+  if (st.phase === 'downloading') {
+    label = `正在下载 ${vLabel}`;
+    showPct = true;
+    cls = ' is-running';
+    note = state.updateDlSpeed || (downloaded > 0 ? '下载中…' : '正在连接下载源…');
+    actions = `<button class="btn sm ghost" type="button" data-upd-cancel>取消下载</button>`;
+  } else if (st.phase === 'verifying') {
+    label = `正在校验 ${vLabel} 安装包`;
+    showPct = true;
+    cls = ' is-verifying';
+    note = 'SHA-256 校验中，通过后自动拉起安装';
+    actions = `<button class="btn sm ghost" type="button" data-upd-cancel>取消</button>`;
+  } else if (st.phase === 'installing') {
+    if (st.pendingPermission) {
+      label = '需要允许「安装未知应用」';
+      cls = ' is-warn';
+      note = '去设置里打开权限，回来后自动继续安装';
+      actions = `<button class="btn sm" type="button" data-upd-permission>去开启权限</button><button class="btn sm ghost" type="button" data-upd-cancel>取消</button>`;
+    } else {
+      label = `安装包已就绪 ${vLabel}`;
+      cls = ' is-done';
+      note = '已调起系统安装器，按提示完成安装';
+      actions = '';
+    }
+  } else if (st.phase === 'failed') {
+    label = `更新 ${vLabel} 失败`;
+    cls = ' is-failed';
+    noteHtml = `<span>${esc(st.error || '下载失败，请重试')}</span>`;
+    actions = `<button class="btn sm" type="button" data-upd-retry>重新下载</button><button class="btn sm ghost" type="button" data-upd-dismiss>忽略</button>`;
+  } else {
+    return '';
+  }
+  const fillPct = st.phase === 'failed' ? 100 : pct;
+  const bytesHtml = totalText ? `<span>${esc(totalText)}</span>` : '';
+  if (!noteHtml && note) noteHtml = `<span>${esc(note)}</span>`;
+  return `<div class="upd-progress${cls}">
+    <div class="upd-progress-head">
+      <span class="upd-progress-label">${label}</span>
+      ${showPct ? `<strong class="upd-progress-pct">${pct}%</strong>` : ''}
+    </div>
+    <div class="upd-progress-track"><div class="upd-progress-fill" style="width:${fillPct}%"></div></div>
+    <div class="upd-progress-meta">${bytesHtml}${noteHtml}</div>
+    ${actions ? `<div class="upd-progress-actions">${actions}</div>` : ''}
+  </div>`;
+}
+
+function updateInstallBtnLabel(latest, st) {
+  if (updateDlActive(st)) {
+    if (st.phase === 'downloading') return `下载中 ${updateDlPercent(st)}%`;
+    if (st.phase === 'verifying') return '校验安装包…';
+    return st.pendingPermission ? '等待安装权限…' : '已调起安装…';
+  }
+  return `${st?.phase === 'failed' ? '重新更新' : '立即更新'} v${latest.versionName}`;
 }
 
 function updateCardHtml(me) {
   const info = state.updateInfo || {};
   const latest = info.latest || null;
+  const cur = currentVersionInfo();
   const connected = !!(state.matrix?.enabled && state.matrix?.roomId);
   const isAdmin = me?.role === 'admin';
-  const hasNew = latest && Number(latest.versionCode) > APP_VERSION_CODE;
+  const hasNew = latest && Number(latest.versionCode) > cur.code;
+  const active = updateDlActive(state.updateDl);
   return `<div class="me-card full upd-card" id="upd-card">
     <h2>☁️ 云端推送</h2>
     <div class="sub">新版本发到 Matrix 同步房间，窝里的鼠窝自动提示下载安装，不用再手动传 APK。</div>
     <div class="upd-row">
       <div class="upd-info">
-        <div class="upd-line"><span class="upd-k">当前版本</span><strong>v${esc(APP_VERSION)}</strong> <span class="upd-code">(${APP_VERSION_CODE})</span></div>
+        <div class="upd-line"><span class="upd-k">当前版本</span><strong>v${esc(cur.version)}</strong> <span class="upd-code">(${cur.code})</span></div>
         <div class="upd-line" id="upd-latest-line"><span class="upd-k">云端最新</span>${latest ? `<strong>v${esc(latest.versionName)}</strong> <span class="upd-code">(${esc(latest.versionCode)})</span>${hasNew ? ' <span class="upd-badge">有新版本</span>' : ' <span class="upd-ok">已是最新</span>'}` : '<span class="upd-none">还没发布过云端版本</span>'}</div>
         <div class="upd-line"><span class="upd-k">同步房间</span>${connected ? `<span>${esc(state.matrix.roomName || '已连接')}</span>` : '<span class="upd-none">先登录 Matrix 并选好房间</span>'}</div>
       </div>
       <div class="upd-actions">
-        ${hasNew ? `<button class="btn sm" id="upd-install" type="button">立即更新 v${esc(latest.versionName)}</button>` : ''}
+        ${hasNew ? `<button class="btn sm" id="upd-install" type="button"${active ? ' disabled' : ''}>${esc(updateInstallBtnLabel(latest, state.updateDl))}</button>` : ''}
         <button class="btn sm ghost" id="upd-check" type="button">检查更新</button>
         ${isAdmin && connected ? `<button class="btn sm ghost" id="upd-invite" type="button">拉更新助手进当前房间</button>` : ''}
       </div>
     </div>
+    <div id="upd-progress-card" class="upd-progress-host">${updateProgressHtml(state.updateDl)}</div>
     ${isAdmin
       ? `<div class="upd-hint">首次启用：点一次「拉更新助手进当前房间」，之后发新版本会自动推送。${info.botUserId ? `助手账号：${esc(info.botUserId)}` : ''}</div>`
       : `<div class="upd-hint">窝主拉一次更新助手进房后，有新版这里会自动弹提示。</div>`}
@@ -3104,45 +3231,200 @@ function updateCardHtml(me) {
 
 function showUpdateModal(latest) {
   if (!latest) return;
+  const cur = currentVersionInfo();
   const size = fmtBytes(latest.size);
   openModal(`${modalHead(`发现新版本 v${esc(latest.versionName)}`)}
     <div class="modal-body upd-modal">
-      <div class="upd-modal-top">当前 v${esc(APP_VERSION)} → 新版本 <strong>v${esc(latest.versionName)}</strong>${size ? ` · ${size}` : ''}</div>
+      <div class="upd-modal-top">当前 v${esc(cur.version)} (${cur.code}) → 新版本 <strong>v${esc(latest.versionName)}</strong>${size ? ` · ${size}` : ''}</div>
       ${latest.changelog ? `<div class="upd-changelog">${esc(latest.changelog)}</div>` : ''}
-      <div class="upd-modal-note">点「立即更新」开始下载，下载完成后按系统提示安装；第一次需要允许「安装未知应用」。</div>
+      <div class="upd-modal-note">点「立即更新」开始下载，下面会显示实时进度；下载校验完成后按系统提示安装，第一次需要允许「安装未知应用」。系统安装器取消或返回后不会重复弹窗。</div>
+      <div id="upd-progress-modal" class="upd-progress-host">${updateProgressHtml(state.updateDl)}</div>
       <div class="upd-actions" style="margin-top:14px;justify-content:flex-end">
         <button class="btn ghost modal-close" type="button">稍后</button>
         <button class="btn" id="upd-go" type="button">立即更新</button>
       </div>
     </div>`);
+  syncUpdateButtons(state.updateDl);
   $('#upd-go')?.addEventListener('click', (e) => {
-    e.currentTarget.disabled = true;
-    e.currentTarget.textContent = '开始下载…';
-    startUpdateInstall(latest);
+    if (updateDlActive(state.updateDl)) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '准备下载…';
+    const started = startUpdateInstall(latest);
+    if (!started) {
+      btn.disabled = false;
+      btn.textContent = '立即更新';
+    }
+    setTimeout(() => refreshUpdateDownloadStatus(), 160);
   });
 }
 
 function startUpdateInstall(latest) {
-  if (!latest || !latest.apkUrl) return toast('这条更新缺少下载地址', true);
+  if (!latest || !latest.apkUrl) {
+    toast('这条更新缺少下载地址', true);
+    return false;
+  }
   try {
     if (window.NestUpdate && typeof window.NestUpdate.downloadAndInstall === 'function') {
+      state.updateDlSample = null;
+      state.updateDlSpeed = '';
       window.NestUpdate.downloadAndInstall(
         String(latest.apkUrl),
         String(latest.sha256 || ''),
         String(latest.versionName || ''),
         Number(latest.versionCode) || 0
       );
-      toast(`已开始下载 v${latest.versionName}`);
-      return;
+      return true;
     }
   } catch (e) {
     toast('启动下载失败：' + (e?.message || e), true);
-    return;
+    return false;
   }
   if (/^https?:\/\//i.test(latest.apkUrl)) {
     window.open(latest.apkUrl, '_blank');
     toast('已打开下载链接');
   }
+  return false;
+}
+
+function normalizeUpdateDl(raw) {
+  if (!raw || typeof raw !== 'object') return { hasState: false, phase: 'idle' };
+  if (raw.hasState === false || !raw.phase || raw.phase === 'idle') return { hasState: false, phase: 'idle' };
+  const p = raw.percent === null || raw.percent === undefined ? null : Number(raw.percent);
+  return {
+    hasState: true,
+    phase: String(raw.phase),
+    versionName: raw.versionName ? String(raw.versionName) : '',
+    versionCode: Number(raw.versionCode) || 0,
+    downloadId: Number(raw.downloadId) || 0,
+    status: Number(raw.status) || 0,
+    downloaded: Math.max(0, Number(raw.downloaded) || 0),
+    total: Math.max(0, Number(raw.total) || 0),
+    percent: p !== null && Number.isFinite(p) && p >= 0 ? Math.max(0, Math.min(100, p)) : null,
+    error: raw.error ? String(raw.error) : '',
+    pendingPermission: !!raw.pendingPermission
+  };
+}
+
+function updateDownloadSpeed(st) {
+  if (st.phase !== 'downloading') {
+    state.updateDlSample = null;
+    state.updateDlSpeed = '';
+    return '';
+  }
+  const now = Date.now();
+  const bytes = Number(st.downloaded) || 0;
+  const key = `${st.versionCode || 0}:${st.downloadId || 0}`;
+  const prev = state.updateDlSample;
+  if (!prev || prev.key !== key || bytes < prev.bytes || now - prev.at > 8000) {
+    state.updateDlSample = { key, bytes, at: now, speed: 0 };
+    state.updateDlSpeed = '';
+    return '';
+  }
+  const dt = (now - prev.at) / 1000;
+  if (dt >= 0.35 && bytes > prev.bytes) {
+    const inst = (bytes - prev.bytes) / dt;
+    prev.speed = prev.speed > 0 ? prev.speed * 0.6 + inst * 0.4 : inst;
+    prev.bytes = bytes;
+    prev.at = now;
+  }
+  state.updateDlSpeed = prev.speed > 0 ? `${fmtByteSize(prev.speed)}/s` : '';
+  return state.updateDlSpeed;
+}
+
+function syncUpdateButtons(st) {
+  const latest = state.updateInfo?.latest;
+  const active = updateDlActive(st);
+  const cardBtn = $('#upd-install');
+  if (cardBtn && latest) {
+    cardBtn.disabled = active;
+    cardBtn.textContent = updateInstallBtnLabel(latest, st);
+  }
+  const goBtn = $('#upd-go');
+  if (goBtn) {
+    if (active) {
+      goBtn.disabled = true;
+      if (st.phase === 'downloading') goBtn.textContent = `下载中 ${updateDlPercent(st)}%`;
+      else if (st.phase === 'verifying') goBtn.textContent = '校验安装包…';
+      else goBtn.textContent = st.pendingPermission ? '等待安装权限…' : '已调起安装';
+    } else {
+      goBtn.disabled = false;
+      goBtn.textContent = st?.phase === 'failed' ? '重新下载' : '立即更新';
+    }
+  }
+  const closeBtn = $('#modal-root .upd-actions .modal-close');
+  if (closeBtn) closeBtn.textContent = active ? '后台下载' : '稍后';
+}
+
+function paintUpdateProgress(st) {
+  const html = updateProgressHtml(st);
+  ['#upd-progress-card', '#upd-progress-modal'].forEach((sel) => {
+    const host = $(sel);
+    if (!host) return;
+    if (host.dataset.sig !== html) {
+      host.innerHTML = html;
+      host.dataset.sig = html;
+    }
+  });
+  syncUpdateButtons(st);
+}
+
+function refreshUpdateDownloadStatus(force = false) {
+  const bridge = window.NestUpdate;
+  if (!bridge || typeof bridge.getDownloadStatus !== 'function') return null;
+  let raw;
+  try {
+    raw = JSON.parse(bridge.getDownloadStatus() || '{}');
+  } catch {
+    return null;
+  }
+  const st = normalizeUpdateDl(raw);
+  const prevPhase = state.updateDl?.phase || 'idle';
+  if (prevPhase !== st.phase) {
+    state.updateDlSample = null;
+    state.updateDlSpeed = '';
+  }
+  updateDownloadSpeed(st);
+  state.updateDl = st;
+  paintUpdateProgress(st);
+  if (!force && prevPhase !== st.phase && st.phase === 'installing' && st.pendingPermission) {
+    toast('请允许「安装未知应用」，回到鼠窝后自动继续安装');
+  }
+  return st;
+}
+
+function startUpdateDownloadWatch() {
+  if (state.updateDlTimer) clearInterval(state.updateDlTimer);
+  if (!window.NestUpdate || typeof window.NestUpdate.getDownloadStatus !== 'function') return;
+  refreshUpdateDownloadStatus(true);
+  state.updateDlTimer = setInterval(() => {
+    if (!state.token || document.hidden) return;
+    refreshUpdateDownloadStatus();
+  }, 600);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshUpdateDownloadStatus(true);
+  });
+}
+
+function cancelUpdateDownload() {
+  try { window.NestUpdate?.cancelDownload?.(); } catch {}
+  state.updateDl = { hasState: false, phase: 'idle' };
+  state.updateDlSample = null;
+  state.updateDlSpeed = '';
+  paintUpdateProgress(state.updateDl);
+  setTimeout(() => refreshUpdateDownloadStatus(true), 160);
+}
+
+function dismissFailedUpdate() {
+  try { window.NestUpdate?.dismissUpdate?.(); } catch {}
+  state.updateDl = { hasState: false, phase: 'idle' };
+  state.updateDlSample = null;
+  state.updateDlSpeed = '';
+  paintUpdateProgress(state.updateDl);
+}
+
+function openUpdateInstallPermission() {
+  try { window.NestUpdate?.openInstallSettings?.(); } catch {}
 }
 
 async function refreshUpdateStatus({ manual = false } = {}) {
@@ -3150,17 +3432,18 @@ async function refreshUpdateStatus({ manual = false } = {}) {
     const d = await api('/update/status');
     state.updateInfo = d;
     const latest = d.latest;
+    const cur = currentVersionInfo();
     const sig = JSON.stringify(latest || null);
     const changed = sig !== state.updateSig;
     state.updateSig = sig;
-    if (latest && Number(latest.versionCode) > APP_VERSION_CODE) {
+    if (latest && Number(latest.versionCode) > cur.code) {
       const key = `nest_update_prompted_${latest.versionCode}`;
       if (manual || !sessionStorage.getItem(key)) {
         sessionStorage.setItem(key, '1');
         if (!$('#upd-go')) showUpdateModal(latest);
       }
     } else if (manual) {
-      toast(latest ? `已是最新版 v${APP_VERSION}` : '还没发布过云端版本');
+      toast(latest ? `已是最新版 v${cur.version}` : '还没发布过云端版本');
     }
     if (changed && state.tab === 'me') {
       const ae = document.activeElement;
@@ -3192,7 +3475,9 @@ function bindUpdateCard(view) {
     if (state.tab === 'me') renderMe();
   });
   $('#upd-install', view)?.addEventListener('click', () => {
+    if (updateDlActive(state.updateDl)) return;
     startUpdateInstall(state.updateInfo?.latest);
+    setTimeout(() => refreshUpdateDownloadStatus(), 160);
   });
   $('#upd-invite', view)?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
@@ -3210,6 +3495,7 @@ function bindUpdateCard(view) {
       btn.textContent = '拉更新助手进当前房间';
     }
   });
+  paintUpdateProgress(state.updateDl);
 }
 
 /* ================= 我的 ================= */
@@ -4005,7 +4291,7 @@ function renderMe() {
       </div>
 
       <div class="me-card full" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div class="me-app-sig" id="me-app-sig"><strong>鼠窝 Nest</strong><div class="sub" style="margin:2px 0 0">本地数据 + Matrix 同步 · v${APP_VERSION}</div></div>
+        <div class="me-app-sig" id="me-app-sig"><strong>鼠窝 Nest</strong><div class="sub" style="margin:2px 0 0">本地数据 + Matrix 同步 · v${esc(currentVersionInfo().version)}</div></div>
         <button class="btn ghost sm" id="me-logout" style="color:var(--red);border-color:rgba(255,107,107,.3)">退出登录</button>
       </div>
     </div>
@@ -7195,6 +7481,30 @@ function bindGlobal() {
       { icon: '📰', title: '分享今日进展', sub: '从今天的论文 / 公众号 / 科技里挑一条', onClick: openShareDigestSheet }
     ]);
   });
+  document.addEventListener('click', (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    if (target.closest('[data-upd-cancel]')) {
+      e.preventDefault();
+      cancelUpdateDownload();
+      return;
+    }
+    if (target.closest('[data-upd-retry]')) {
+      e.preventDefault();
+      startUpdateInstall(state.updateInfo?.latest);
+      setTimeout(() => refreshUpdateDownloadStatus(), 160);
+      return;
+    }
+    if (target.closest('[data-upd-permission]')) {
+      e.preventDefault();
+      openUpdateInstallPermission();
+      return;
+    }
+    if (target.closest('[data-upd-dismiss]')) {
+      e.preventDefault();
+      dismissFailedUpdate();
+    }
+  });
   $('#btn-send')?.addEventListener('click', sendText);
   $('#btn-sticker')?.addEventListener('click', () => setStickerPanel(!state.stickerPanelOpen));
   $('#sticker-close')?.addEventListener('click', () => setStickerPanel(false));
@@ -7305,7 +7615,7 @@ window.__nestOpenNotify = function (kind) {
       switchTab('me');
       refreshUpdateStatus({ manual: false }).then(() => {
         const latest = state.updateInfo?.latest;
-        if (latest && Number(latest.versionCode) > APP_VERSION_CODE) {
+        if (latest && Number(latest.versionCode) > currentVersionCode()) {
           sessionStorage.setItem(`nest_update_prompted_${latest.versionCode}`, '1');
           showUpdateModal(latest);
         }

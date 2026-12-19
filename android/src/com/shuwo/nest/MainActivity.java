@@ -464,6 +464,9 @@ public class MainActivity extends Activity {
     @Override
     public void onPause() {
         setUiActive(false);
+        if (updateHelper != null) {
+            updateHelper.onPause();
+        }
         if (webView != null) {
             webView.onPause();
         }
@@ -539,6 +542,42 @@ public class MainActivity extends Activity {
         public void downloadAndInstall(String apkUrl, String sha256, String versionName, int versionCode) {
             if (MainActivity.this.updateHelper != null) {
                 MainActivity.this.updateHelper.downloadAndInstall(apkUrl, sha256, versionName, versionCode);
+            }
+        }
+
+        @JavascriptInterface
+        public String getDownloadStatus() {
+            UpdateHelper helper = MainActivity.this.updateHelper;
+            return helper == null ? "{\"hasState\":false,\"phase\":\"idle\"}" : helper.getDownloadStatus();
+        }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            UpdateHelper helper = MainActivity.this.updateHelper;
+            return helper == null ? "{}" : helper.getAppVersion();
+        }
+
+        @JavascriptInterface
+        public void cancelDownload() {
+            UpdateHelper helper = MainActivity.this.updateHelper;
+            if (helper != null) {
+                helper.cancelDownload();
+            }
+        }
+
+        @JavascriptInterface
+        public void dismissUpdate() {
+            UpdateHelper helper = MainActivity.this.updateHelper;
+            if (helper != null) {
+                helper.dismissUpdate();
+            }
+        }
+
+        @JavascriptInterface
+        public void openInstallSettings() {
+            UpdateHelper helper = MainActivity.this.updateHelper;
+            if (helper != null) {
+                helper.openInstallSettings();
             }
         }
     }

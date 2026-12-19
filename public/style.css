@@ -2307,3 +2307,39 @@ body.fn-open { overflow: hidden; }
 @media (max-width: 560px) {
   .push-form-row { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 云端更新下载进度 */
+.upd-progress-host { margin-top: 12px; min-width: 0; }
+.upd-progress-host:empty { display: none; }
+.upd-progress {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  padding: 11px 12px; border-radius: 12px;
+  border: 1px solid rgba(200, 245, 96, .18);
+  background: rgba(200, 245, 96, .055);
+}
+.upd-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
+.upd-progress-label { font-size: 12.5px; font-weight: 650; color: var(--text); min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.upd-progress-pct { flex: none; font-size: 15px; color: var(--accent); font-variant-numeric: tabular-nums; }
+.upd-progress-track { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, .09); overflow: hidden; }
+.upd-progress-fill { position: relative; height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, #8fd34d, var(--accent)); transition: width .35s ease; overflow: hidden; }
+.upd-progress.is-running .upd-progress-fill::after {
+  content: ''; position: absolute; inset: 0; transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .35), transparent);
+  animation: updShimmer 1.4s linear infinite;
+}
+@keyframes updShimmer { to { transform: translateX(100%); } }
+.upd-progress-meta { display: flex; align-items: center; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); line-height: 1.5; min-width: 0; }
+.upd-progress-meta span { min-width: 0; overflow-wrap: anywhere; }
+.upd-progress-actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.upd-progress.is-verifying { border-color: rgba(101, 199, 255, .25); background: rgba(101, 199, 255, .06); }
+.upd-progress.is-verifying .upd-progress-fill { background: linear-gradient(90deg, #65c7ff, #c8f560); }
+.upd-progress.is-done .upd-progress-fill { background: var(--accent); }
+.upd-progress.is-warn { border-color: rgba(255, 173, 77, .3); background: rgba(255, 173, 77, .07); }
+.upd-progress.is-warn .upd-progress-fill { background: linear-gradient(90deg, #ffad4d, #ffd36e); }
+.upd-progress.is-failed { border-color: rgba(255, 107, 107, .32); background: rgba(255, 107, 107, .07); }
+.upd-progress.is-failed .upd-progress-fill { background: rgba(255, 107, 107, .7); }
+.upd-progress.is-failed .upd-progress-label { color: #ffb3b3; }
+@media (prefers-reduced-motion: reduce) {
+  .upd-progress-fill { transition: none; }
+  .upd-progress.is-running .upd-progress-fill::after { animation: none; }
+}
