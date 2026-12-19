@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.3.9';
-const APP_VERSION_CODE = 26;
+const APP_VERSION = '3.4.0';
+const APP_VERSION_CODE = 27;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -76,6 +76,9 @@ const state = {
   pushBusy: false,
   pushError: '',
   pushPollTimer: null,
+  webPushStatus: null,
+  webPushBusy: false,
+  webPushError: '',
   sources: [],
   unreadNotif: 0,
   modalCleanup: null,
@@ -368,6 +371,7 @@ async function enterApp() {
   loadGame().catch(() => {});
   loadFeedback().catch(() => {});
   loadPushStatus().then(syncNativePush).catch(() => {});
+  loadWebPushStatus().catch(() => {});
   loadFridayCard().catch(() => {});
   connectWS();
   switchTab(state.tab || 'chats');
@@ -519,6 +523,13 @@ function handleWS(ev) {
       }
       if (state.tab === 'digest') loadDigest(true).catch(() => {});
     }
+  }
+  if (ev.type === 'webpush:update') {
+    loadWebPushStatus().then(() => {
+      if (state.tab === 'me' && !state.webPushBusy) renderMe();
+    }).catch(() => {});
+    if (ev.action === 'save') toast('窝主的离线推送配置已同步到本机');
+    return;
   }
   if (ev.type === 'feedback:update') {
     updateFeedbackBadge(Number(ev.count));
@@ -3501,19 +3512,21 @@ function bindUpdateCard(view) {
 /* ================= 我的 ================= */
 async function loadMeData() {
   try {
-    const [members, sources, invites, matrix, upd, push] = await Promise.all([
+    const [members, sources, invites, matrix, upd, push, webpush] = await Promise.all([
       api('/members'),
       api('/sources'),
       api('/invites'),
       api('/matrix/status').catch(() => null),
       api('/update/status').catch(() => null),
-      api('/push/status').catch(() => null)
+      api('/push/status').catch(() => null),
+      api('/webpush/status').catch(() => null)
     ]);
     state.members = members.members;
     state.sources = sources.sources;
     state.invites = invites.invites;
     if (upd) state.updateInfo = upd;
     if (push) state.pushStatus = push;
+    if (webpush) state.webPushStatus = webpush;
     syncNativePush();
     if (matrix) {
       state.matrix = matrix;
@@ -4156,6 +4169,220 @@ function bindPushCard(view) {
   });
 }
 
+const WEBPUSH_PROVIDER_META = {
+  feishu: {
+    label: '飞书群机器人',
+    fieldLabel: '飞书群机器人 Webhook',
+    placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+    guide: '在飞书里建一个群（把哥们拉进来）→ 群设置 → 群机器人 → 添加「自定义机器人」→ 复制 Webhook 地址粘到上面。安全设置选「自定义关键词」填 <b>鼠窝</b>。之后群里有人发消息，所有飞书群成员都会收到手机通知。'
+  },
+  wecom: {
+    label: '企业微信群机器人',
+    fieldLabel: '企业微信群机器人 Webhook',
+    placeholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+    guide: '在企业微信里建群（把哥们拉进来）→ 群设置 → 群机器人 → 添加机器人 → 复制 Webhook 地址。手机装企业微信并允许通知即可，群里成员都会收到。'
+  },
+  dingtalk: {
+    label: '钉钉群机器人',
+    fieldLabel: '钉钉群机器人 Webhook',
+    placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+    guide: '在钉钉里建群（把哥们拉进来）→ 群设置 → 机器人 → 添加机器人 → 自定义机器人 → 复制 Webhook 地址。安全设置选「自定义关键词」填 <b>鼠窝</b>。'
+  },
+  wxpusher: {
+    label: 'WxPusher',
+    fieldLabel: '',
+    placeholder: '',
+    guide: '到 wxpusher.zjiecode.com 后台注册并创建一个应用，再建一个主题：复制应用的 <b>appToken</b> 和主题 ID；把主题的订阅二维码发给哥们扫码订阅。消息会走 WxPusher 的通知通道，不用打开鼠窝、不用挂后台（首次配置需要几分钟，订阅者按提示接收）。'
+  },
+  custom: {
+    label: '通用 Webhook',
+    fieldLabel: 'Webhook 地址',
+    placeholder: 'https://你的转发服务/notify',
+    guide: '任何能接收 JSON POST 的地址都行；会发送 <code>{"title":"鼠窝 Nest · 新群消息","text":"发信人：内容"}</code>。适合自建转发服务或其它自动化工具。'
+  }
+};
+
+async function loadWebPushStatus() {
+  try {
+    state.webPushStatus = await api('/webpush/status');
+  } catch {}
+  return state.webPushStatus;
+}
+
+function webPushCardHtml(me) {
+  const w = state.webPushStatus || {};
+  const isAdmin = me?.role === 'admin';
+  const provider = w.provider || 'feishu';
+  const meta = WEBPUSH_PROVIDER_META[provider] || WEBPUSH_PROVIDER_META.feishu;
+  const configured = !!w.configured;
+  const statusText = configured ? `已开启 · ${w.providerName || meta.label}` : '未配置';
+  const statusCls = configured ? 'ok' : 'wait';
+  const whenText = w.when === 'always' ? '始终同时发送' : '小米推送未配置或失败时兜底';
+  const updated = w.updatedAt
+    ? `${w.updatedBy ? `@${esc(w.updatedBy)} · ` : ''}${new Date(w.updatedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`
+    : '还没保存过';
+  const providerOptions = Object.entries(WEBPUSH_PROVIDER_META)
+    .map(([id, m]) => `<option value="${id}" ${id === provider ? 'selected' : ''}>${esc(m.label)}</option>`)
+    .join('');
+
+  const adminForm = isAdmin ? `
+    <div class="push-form">
+      <div class="mx-field">
+        <label>推送通道</label>
+        <select class="input" id="webpush-provider">${providerOptions}</select>
+      </div>
+      <div class="mx-field" id="wp-url-field" ${provider === 'wxpusher' ? 'style="display:none"' : ''}>
+        <label id="wp-url-label">${esc(meta.fieldLabel || 'Webhook 地址')}</label>
+        <input class="input" id="webpush-url" value="${esc(provider === 'wxpusher' ? '' : (w.url || ''))}" placeholder="${esc(meta.placeholder || '')}" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <div class="wp-wx-fields" id="wp-wx-fields" ${provider === 'wxpusher' ? '' : 'style="display:none"'}>
+        <div class="mx-field">
+          <label>WxPusher AppToken</label>
+          <input class="input" id="webpush-token" type="password" placeholder="${w.hasToken ? '已保存，不改就留空' : 'AT_ 开头的 appToken'}" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="mx-field">
+          <label>主题 ID（topicIds，多个用逗号分隔）</label>
+          <input class="input" id="webpush-topics" value="${esc((w.topicIds || []).join(','))}" placeholder="例如 12345" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+      </div>
+      <label class="push-check">
+        <input type="checkbox" id="webpush-always" ${w.when === 'always' ? 'checked' : ''}>
+        <span>同时发送：即使小米推送成功也发一份外部通知（默认只在小米推送没配或失败时兜底，避免重复提醒）</span>
+      </label>
+      <div class="wp-guide" id="webpush-guide">${meta.guide}</div>
+      <div class="mx-hint">保存后会自动通过 Matrix 同步房间发给窝里成员；他们打开鼠窝就会生效，不用自己填。appToken / Webhook 属于敏感信息，只会发到你们自己的私密房间。</div>
+    </div>` : `
+    <div class="wp-guide">${configured
+      ? `窝主已经配好 <b>${esc(w.providerName || meta.label)}</b>，这台手机会自动同步配置，不需要你填任何东西。想确认能不能收到通知，点一下「发送测试推送」即可。`
+      : '窝主还没设置外部离线推送。设置好以后你这里不用填任何东西，登录着账号、加入鼠窝同步房间，打开软件就会自动生效。'}</div>`;
+
+  return `<div class="me-card full mx-card" id="webpush-card">
+    <div class="mx-head">
+      <div>
+        <h2>🔔 外部离线推送</h2>
+        <div class="sub">借用飞书 / 企业微信 / 钉钉 / WxPusher 的官方通知通道：群里有人发消息，手机锁屏也能收到，不用打开鼠窝、不用挂后台。</div>
+      </div>
+      <span class="mx-pill ${statusCls}">${esc(statusText)}</span>
+    </div>
+    <div class="mx-info-grid">
+      <div class="mx-info-row"><span>当前通道</span><b>${configured ? esc(w.providerName || meta.label) : '未配置'}</b></div>
+      <div class="mx-info-row"><span>触发方式</span><b>${configured ? esc(whenText) : '—'}</b></div>
+      <div class="mx-info-row"><span>最近更新</span><b>${configured ? updated : '—'}</b></div>
+    </div>
+    ${adminForm}
+    <div class="mx-error ${state.webPushError ? 'show' : ''}" id="webpush-error">${esc(state.webPushError || '')}</div>
+    <div class="mx-actions">
+      ${isAdmin ? `<button class="btn sm" id="webpush-save" type="button">保存并同步</button>` : `<button class="btn ghost sm" id="webpush-refresh" type="button">刷新配置</button>`}
+      ${configured ? `<button class="btn ghost sm" id="webpush-test" type="button">发送测试推送</button>` : ''}
+      ${isAdmin ? `<button class="btn ghost sm" id="webpush-clear" type="button">清除配置</button>` : ''}
+    </div>
+    <div class="mx-hint">通知会以群机器人 / 服务号消息的形式出现在对应软件里，点开看到的是发信人和消息内容；它不是鼠窝 App 自带的系统级通道。要做到真正"关掉鼠窝也能收、点开直接进鼠窝群聊"，仍然需要小米推送，但那个必须自己到小米开放平台注册应用。</div>
+  </div>`;
+}
+
+function bindWebPushCard(view) {
+  const card = $('#webpush-card', view);
+  if (!card) return;
+  const errEl = $('#webpush-error', card);
+  const showErr = (msg) => {
+    state.webPushError = msg || '';
+    if (!errEl) return;
+    errEl.textContent = msg || '';
+    errEl.classList.toggle('show', !!msg);
+  };
+  const providerSelect = $('#webpush-provider', card);
+  const syncProviderFields = () => {
+    const p = providerSelect?.value || 'feishu';
+    const meta = WEBPUSH_PROVIDER_META[p] || WEBPUSH_PROVIDER_META.feishu;
+    const urlField = $('#wp-url-field', card);
+    const urlInput = $('#webpush-url', card);
+    const urlLabel = $('#wp-url-label', card);
+    const wxBox = $('#wp-wx-fields', card);
+    const guide = $('#webpush-guide', card);
+    if (urlField) urlField.style.display = p === 'wxpusher' ? 'none' : '';
+    if (urlLabel) urlLabel.textContent = meta.fieldLabel || 'Webhook 地址';
+    if (urlInput) urlInput.placeholder = meta.placeholder || '';
+    if (wxBox) wxBox.style.display = p === 'wxpusher' ? 'flex' : 'none';
+    if (guide) guide.innerHTML = meta.guide;
+  };
+  providerSelect?.addEventListener('change', syncProviderFields);
+
+  $('#webpush-save', card)?.addEventListener('click', async () => {
+    if (state.webPushBusy) return;
+    state.webPushBusy = true;
+    showErr('');
+    const provider = providerSelect?.value || 'feishu';
+    try {
+      const d = await api('/webpush/config', {
+        method: 'POST',
+        body: {
+          provider,
+          url: provider === 'wxpusher' ? '' : ($('#webpush-url', card)?.value || ''),
+          appToken: provider === 'wxpusher' ? ($('#webpush-token', card)?.value || '') : '',
+          topicIds: provider === 'wxpusher' ? ($('#webpush-topics', card)?.value || '') : [],
+          when: $('#webpush-always', card)?.checked ? 'always' : 'fallback'
+        }
+      });
+      state.webPushStatus = d;
+      state.webPushBusy = false;
+      const sync = d.sync || {};
+      if (sync.error) {
+        state.webPushError = `配置已保存到本机，但同步到小窝房间失败：${sync.error}`;
+        renderMe();
+        toast('已保存，但同步给小窝成员失败', true);
+        return;
+      }
+      state.webPushError = '';
+      renderMe();
+      if (sync.skipped) toast('配置已保存；登录 Matrix 并选好同步房间后会自动同步给哥们');
+      else toast('配置已保存，并同步给了窝里成员');
+    } catch (e) {
+      state.webPushBusy = false;
+      showErr(e.message || '保存失败');
+    }
+  });
+
+  $('#webpush-test', card)?.addEventListener('click', async () => {
+    if (state.webPushBusy) return;
+    state.webPushBusy = true;
+    showErr('');
+    try {
+      const d = await api('/webpush/test', { method: 'POST', body: {} });
+      state.webPushBusy = false;
+      toast(`测试通知已发给${d.providerName || '推送通道'}，去手机通知栏看看`);
+    } catch (e) {
+      state.webPushBusy = false;
+      showErr(e.message || '测试推送失败');
+    }
+  });
+
+  $('#webpush-clear', card)?.addEventListener('click', async () => {
+    if (state.webPushBusy) return;
+    if (!confirm('清除全员离线推送配置？会同步到窝里成员，大家的手机都不再收到外部通知。')) return;
+    state.webPushBusy = true;
+    showErr('');
+    try {
+      const d = await api('/webpush/config', { method: 'DELETE' });
+      state.webPushStatus = d;
+      state.webPushBusy = false;
+      state.webPushError = d.sync?.error ? `已清除本机配置，但同步到房间失败：${d.sync.error}` : '';
+      renderMe();
+      toast(d.sync?.error ? '已清除本机配置，但同步失败' : '已清除离线推送配置');
+    } catch (e) {
+      state.webPushBusy = false;
+      showErr(e.message || '清除失败');
+    }
+  });
+
+  $('#webpush-refresh', card)?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    await loadWebPushStatus();
+    if (state.tab === 'me') renderMe();
+    toast('已刷新离线推送配置');
+  });
+}
+
 function renderMe() {
   const view = $('#view-me');
   const me = state.me;
@@ -4189,6 +4416,8 @@ function renderMe() {
       </div>
 
       ${matrixCardHtml(me)}
+
+      ${webPushCardHtml(me)}
 
       ${pushCardHtml(me)}
 
@@ -4299,6 +4528,7 @@ function renderMe() {
 
   bindBiliMeCard();
   bindMatrixCard(view);
+  bindWebPushCard(view);
   bindPushCard(view);
   bindUpdateCard(view);
   updateBiliAccountBtn();

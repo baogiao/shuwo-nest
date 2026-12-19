@@ -24,6 +24,7 @@ const { bus } = await import('./bus.js');
 const { FIXED_INVITES, findFixedInvite, normalizeInviteCode } = await import('./fixed-invites.js');
 const matrixMod = await import('./matrix.js');
 const mipush = await import('./mipush.js');
+const webpush = await import('./webpush.js');
 
 const app = express();
 const PORT = Number(process.env.PORT || 8787);
@@ -142,7 +143,19 @@ async function createMessage(room, user, type, content, opts = {}) {
   const message = hydrateMessage(row);
   bus.emit('room:message', { roomId: room.id, message });
   if (room.type === 'group') {
-    mipush.notifyChatMessage({ roomId: room.id, sender: user, message }).catch(() => {});
+    // 先尝试小米推送；如果没配/失败，用外部离线推送兜底；配置了“始终同时发送”则两条都发
+    (async () => {
+      let mi = { ok: false, skipped: true };
+      try {
+        mi = await mipush.notifyChatMessage({ roomId: room.id, sender: user, message });
+      } catch {}
+      const wpCfg = webpush.readWebPushConfig();
+      if (!webpush.isWebPushConfigured(wpCfg)) return;
+      if (mi?.ok && wpCfg.when !== 'always') return;
+      try {
+        await webpush.notifyChatMessage({ roomId: room.id, sender: user, message });
+      } catch {}
+    })().catch(() => {});
   }
   let syncError = null;
   if (room.type === 'group') {
@@ -380,6 +393,47 @@ app.delete('/api/push/config', auth, (req, res) => res.json(mipush.clearPushConf
 app.post('/api/push/test', auth, async (req, res) => {
   try {
     res.json(await mipush.testPush(req.user));
+  } catch (e) {
+    res.status(502).json({ error: e.message || '测试推送失败' });
+  }
+});
+
+// ---------- 外部离线推送（飞书 / 企微 / 钉钉 / WxPusher / 通用 Webhook） ----------
+app.get('/api/webpush/status', auth, (req, res) => res.json(webpush.webPushStatus()));
+
+app.post('/api/webpush/config', auth, async (req, res) => {
+  try {
+    if (req.user?.role !== 'admin') return res.status(403).json({ error: '只有窝主能设置全员离线推送' });
+    const saved = webpush.saveWebPushConfig(req.body || {}, req.user);
+    const cfg = webpush.readWebPushConfig();
+    let sync = { skipped: true };
+    try {
+      sync = await matrixMod.pushWebPushConfig(req.user, 'save', cfg);
+    } catch (e) {
+      sync = { error: matrixMod.friendlyError?.(e) || e.message || String(e) };
+    }
+    res.json({ ...saved, sync });
+  } catch (e) {
+    res.status(400).json({ error: e.message || '保存离线推送配置失败' });
+  }
+});
+
+app.delete('/api/webpush/config', auth, async (req, res) => {
+  if (req.user?.role !== 'admin') return res.status(403).json({ error: '只有窝主能清除全员离线推送' });
+  const now = Math.max(Date.now(), webpush.readWebPushConfig().updatedAt + 1);
+  const cleared = webpush.clearWebPushConfig({ updatedAt: now, updatedBy: req.user.username, source: 'local' });
+  let sync = { skipped: true };
+  try {
+    sync = await matrixMod.pushWebPushConfig(req.user, 'clear', { updatedAt: now });
+  } catch (e) {
+    sync = { error: matrixMod.friendlyError?.(e) || e.message || String(e) };
+  }
+  res.json({ ...cleared, sync });
+});
+
+app.post('/api/webpush/test', auth, async (req, res) => {
+  try {
+    res.json(await webpush.testWebPush(req.user));
   } catch (e) {
     res.status(502).json({ error: e.message || '测试推送失败' });
   }

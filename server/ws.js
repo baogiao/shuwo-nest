@@ -154,6 +154,9 @@ export function initWS(server) {
   bus.on('feedback:update', (payload) => {
     broadcastAll({ type: 'feedback:update', count: payload.count, item: payload.item || null });
   });
+  bus.on('webpush:update', (payload = {}) => {
+    broadcastAll({ type: 'webpush:update', action: payload.action || 'save', updatedBy: payload.updatedBy || '' });
+  });
 }
 
 export function closeWS() {

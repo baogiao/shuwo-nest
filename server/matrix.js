@@ -22,6 +22,7 @@ import { nowISO, hashPassword, randomId, sleep } from './util.js';
 import { FIXED_INVITES } from './fixed-invites.js';
 import * as friday from './friday.js';
 import * as feedback from './feedback.js';
+import * as webpush from './webpush.js';
 
 const DEFAULT_HOMESERVER = 'https://exarius.org';
 const PHOTO_DIR = path.join(DATA_DIR, 'uploads', 'friday');
@@ -29,6 +30,7 @@ const STICKER_DIR = path.join(DATA_DIR, 'uploads', 'stickers');
 const MATRIX_COMMENT_EVENT = 'com.shuwo.friday';
 const MATRIX_UPDATE_EVENT = 'com.shuwo.update';
 const MATRIX_FEEDBACK_EVENT = 'com.shuwo.feedback';
+const MATRIX_WEBPUSH_EVENT = 'com.shuwo.webpush';
 const UPDATE_BOT_USER_ID = '@shuwo_updater_e3a6:exarius.org';
 
 let syncAbort = null;
@@ -693,6 +695,32 @@ async function applyFeedbackEvent(cfg, event) {
   markEventSeen(evId);
 }
 
+async function applyWebPushEvent(cfg, event) {
+  const evId = event?.event_id;
+  if (!evId || eventSeen(evId)) return;
+  const c = event.content || {};
+  const isOwnSender = event.sender === cfg.userId;
+  const user = resolveLocalUser(cfg, event.sender, c, isOwnSender);
+  // 只接受窝主同步的离线推送配置，普通成员的事件直接忽略
+  if (!user || user.role !== 'admin') {
+    markEventSeen(evId);
+    return;
+  }
+  try {
+    const res = webpush.applyRemoteWebPushConfig(c, user.username);
+    if (res.changed) {
+      bus.emit('webpush:update', {
+        action: res.action || 'save',
+        updatedBy: user.username,
+        updatedAt: c.updatedAt || 0
+      });
+    }
+  } catch (e) {
+    console.warn('[matrix] apply webpush event:', e.message);
+  }
+  markEventSeen(evId);
+}
+
 async function applyRoomEvent(cfg, roomId, event) {
   if (!event || !event.type) return;
   if (event.type === 'm.room.message') {
@@ -703,6 +731,8 @@ async function applyRoomEvent(cfg, roomId, event) {
     await applyFridayEvent(cfg, event);
   } else if (event.type === MATRIX_FEEDBACK_EVENT) {
     await applyFeedbackEvent(cfg, event);
+  } else if (event.type === MATRIX_WEBPUSH_EVENT) {
+    await applyWebPushEvent(cfg, event);
   } else if (event.type === MATRIX_UPDATE_EVENT) {
     applyUpdateEvent(event);
   }
@@ -1566,6 +1596,43 @@ export async function pushFeedback(user, item) {
   } catch (e) {
     const msg = friendlyError(e);
     console.warn('[matrix] send feedback:', msg);
+    return { error: msg };
+  }
+}
+
+export async function pushWebPushConfig(user, action, config) {
+  const cfg = readCfg();
+  if (!cfg) return { skipped: true };
+  if (!cfg.roomId) return { error: '还没选择同步房间，配置只保存在本机' };
+  const txnId = `nest-wp-${Date.now()}-${randomId(5)}`;
+  const content = action === 'clear'
+    ? { v: 1, action: 'clear', updatedAt: Number(config?.updatedAt) || Date.now(), username: user.username, updatedBy: user.username }
+    : {
+        v: 1,
+        action: 'save',
+        provider: config.provider,
+        url: config.url,
+        appToken: config.appToken,
+        topicIds: config.topicIds,
+        when: config.when,
+        enabled: true,
+        updatedAt: Number(config.updatedAt) || Date.now(),
+        username: user.username,
+        updatedBy: user.username
+      };
+  try {
+    const data = await mxRequest(
+      cfg.hs,
+      cfg.token,
+      'PUT',
+      `/_matrix/client/v3/rooms/${encodeURIComponent(cfg.roomId)}/send/${encodeURIComponent(MATRIX_WEBPUSH_EVENT)}/${encodeURIComponent(txnId)}`,
+      content,
+      { timeout: 12000 }
+    );
+    return { ok: true, eventId: data?.event_id || '' };
+  } catch (e) {
+    const msg = friendlyError(e);
+    console.warn('[matrix] send webpush:', msg);
     return { error: msg };
   }
 }

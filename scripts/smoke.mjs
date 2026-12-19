@@ -60,6 +60,24 @@ const pushMock = http.createServer((req, res) => {
 });
 await new Promise((resolve) => pushMock.listen(MOCK_PUSH_PORT, '127.0.0.1', resolve));
 
+const MOCK_WEBPUSH_PORT = PORT + 2;
+const webhooks = [];
+const webPushMock = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (chunk) => (body += chunk));
+  req.on('end', () => {
+    let json = null;
+    try { json = JSON.parse(body); } catch {}
+    webhooks.push({ url: req.url, type: req.headers['content-type'] || '', json, raw: body });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url.startsWith('/feishu')) res.end(JSON.stringify({ code: 0, msg: 'success' }));
+    else if (req.url.startsWith('/wxpusher')) res.end(JSON.stringify({ code: 1000, msg: '处理成功', data: [{ topicId: 123, code: 1000, status: '创建发送任务成功' }] }));
+    else if (req.url.startsWith('/fail')) res.end(JSON.stringify({ errcode: 93000, errmsg: 'invalid webhook' }));
+    else res.end(JSON.stringify({ errcode: 0, errmsg: 'ok' }));
+  });
+});
+await new Promise((resolve) => webPushMock.listen(MOCK_WEBPUSH_PORT, '127.0.0.1', resolve));
+
 const server = spawn(process.execPath, ['server/index.js'], {
   cwd: ROOT,
   env: {
@@ -67,7 +85,8 @@ const server = spawn(process.execPath, ['server/index.js'], {
     PORT: String(PORT),
     NEST_DATA_DIR: DATA_DIR,
     NEST_NO_AUTO_FETCH: '1',
-    NEST_MIPUSH_API_URL: `http://127.0.0.1:${MOCK_PUSH_PORT}/v3/message/alias`
+    NEST_MIPUSH_API_URL: `http://127.0.0.1:${MOCK_PUSH_PORT}/v3/message/alias`,
+    NEST_WXPUSHER_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/wxpusher`
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -244,6 +263,77 @@ try {
   const pushCleared = await req('DELETE', '/push/config', { token });
   ok(pushCleared.status === 200 && pushCleared.data.configured === false, '清除小米推送本机配置');
 
+  // 外部离线推送：权限、配置校验、各家格式、群聊触发、与小米推送的兜底关系
+  const wpInit = await req('GET', '/webpush/status', { token });
+  ok(wpInit.status === 200 && wpInit.data.configured === false, '外部离线推送默认未配置');
+  const wpDenied = await req('POST', '/webpush/config', { token: token2, body: { provider: 'feishu', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/feishu` } });
+  ok(wpDenied.status === 403, '普通成员不能修改全员离线推送配置');
+  const wpBadUrl = await req('POST', '/webpush/config', { token, body: { provider: 'feishu', url: 'ftp://bad' } });
+  ok(wpBadUrl.status === 400, '外部推送非法地址被拒');
+  const wpBadWx = await req('POST', '/webpush/config', { token, body: { provider: 'wxpusher', appToken: 'bad', topicIds: '123' } });
+  ok(wpBadWx.status === 400, 'WxPusher 非法 appToken 被拒');
+  const wpBadWxTopic = await req('POST', '/webpush/config', { token, body: { provider: 'wxpusher', appToken: 'AT_test_token', topicIds: 'abc' } });
+  ok(wpBadWxTopic.status === 400, 'WxPusher 非法主题 ID 被拒');
+
+  const wpFeishu = await req('POST', '/webpush/config', { token, body: { provider: 'feishu', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/feishu?hook=1`, when: 'fallback' } });
+  ok(wpFeishu.status === 200 && wpFeishu.data.configured === true && wpFeishu.data.providerName === '飞书群机器人' && wpFeishu.data.sync?.skipped === true, '保存飞书离线推送配置（未登录 Matrix 时仅存本机）');
+
+  webhooks.length = 0;
+  const wpTest1 = await req('POST', '/webpush/test', { token });
+  ok(wpTest1.status === 200 && wpTest1.data.ok === true && webhooks.length === 1, '发送飞书测试推送');
+  ok(webhooks[0]?.json?.msg_type === 'text' && String(webhooks[0]?.json?.content?.text || '').includes('鼠窝 Nest 推送测试'), '飞书测试消息格式正确');
+
+  webhooks.length = 0;
+  const wpMsg = await req('POST', `/rooms/${group.id}/messages`, { token: token2, body: { type: 'text', text: '飞书离线推送测试消息' } });
+  await sleep(350);
+  ok(wpMsg.status === 200 && webhooks.length === 1 && String(webhooks[0]?.json?.content?.text || '').includes('pxj')
+    && String(webhooks[0]?.json?.content?.text || '').includes('飞书离线推送测试消息'),
+    '群聊发消息触发飞书离线推送');
+
+  const wpWecom = await req('POST', '/webpush/config', { token, body: { provider: 'wecom', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/wecom` } });
+  webhooks.length = 0;
+  const wpTest2 = await req('POST', '/webpush/test', { token });
+  ok(wpWecom.status === 200 && wpTest2.status === 200 && webhooks.length === 1
+    && webhooks[0]?.json?.msgtype === 'text' && String(webhooks[0]?.json?.text?.content || '').includes('鼠窝 Nest'), '企业微信推送格式正确');
+
+  const wpDing = await req('POST', '/webpush/config', { token, body: { provider: 'dingtalk', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/dingtalk` } });
+  webhooks.length = 0;
+  const wpTest3 = await req('POST', '/webpush/test', { token });
+  ok(wpDing.status === 200 && wpTest3.status === 200 && webhooks.length === 1 && webhooks[0]?.json?.msgtype === 'text', '钉钉推送格式正确');
+
+  const wpWx = await req('POST', '/webpush/config', { token, body: { provider: 'wxpusher', appToken: 'AT_test_token', topicIds: '123, 456' } });
+  ok(wpWx.status === 200 && wpWx.data.configured === true && wpWx.data.hasToken === true
+    && JSON.stringify(wpWx.data.topicIds) === '[123,456]' && !('appToken' in wpWx.data), '保存 WxPusher 配置且不回传 appToken');
+  webhooks.length = 0;
+  const wpTest4 = await req('POST', '/webpush/test', { token });
+  const wxPayload = webhooks[0]?.json || {};
+  ok(wpTest4.status === 200 && webhooks.length === 1 && wxPayload.appToken === 'AT_test_token'
+    && JSON.stringify(wxPayload.topicIds) === '[123,456]' && wxPayload.contentType === 1,
+    'WxPusher 推送载荷正确');
+  ok(webhooks[0]?.url === '/wxpusher', 'WxPusher 走单独的消息接口');
+  ok(String(wxPayload.summary || '').length <= 100 && String(wxPayload.content || '').includes('鼠窝 Nest'), 'WxPusher 摘要长度与正文正确');
+
+  const wpFailCfg = await req('POST', '/webpush/config', { token, body: { provider: 'wecom', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/fail` } });
+  const wpFailTest = await req('POST', '/webpush/test', { token });
+  ok(wpFailCfg.status === 200 && wpFailTest.status === 502 && /推送失败/.test(wpFailTest.data.error || ''), '推送服务报错时返回明确错误');
+
+  // 与小米推送的兜底/同时发送关系：fallback 时小米成功就不发 webhook；always 时两边都发
+  await req('POST', '/push/config', { token, body: { appId: 'test-id', appKey: 'test-key', appSecret: 'test-secret' } });
+  await req('POST', '/webpush/config', { token, body: { provider: 'feishu', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/feishu?hook=2`, when: 'fallback' } });
+  pushes.length = 0; webhooks.length = 0;
+  await req('POST', `/rooms/${group.id}/messages`, { token: token2, body: { type: 'text', text: '小米成功时不发 webhook' } });
+  await sleep(350);
+  ok(pushes.length === 1 && webhooks.length === 0, 'fallback 模式：小米推送成功时不重复发外部通知');
+  await req('POST', '/webpush/config', { token, body: { provider: 'feishu', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/feishu?hook=2`, when: 'always' } });
+  pushes.length = 0; webhooks.length = 0;
+  await req('POST', `/rooms/${group.id}/messages`, { token: token2, body: { type: 'text', text: '两边同时发' } });
+  await sleep(350);
+  ok(pushes.length === 1 && webhooks.length === 1, 'always 模式：小米推送与外部通知同时发送');
+
+  const wpCleared = await req('DELETE', '/webpush/config', { token });
+  ok(wpCleared.status === 200 && wpCleared.data.configured === false, '清除外部离线推送配置');
+  await req('DELETE', '/push/config', { token });
+
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
   ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');
@@ -259,6 +349,7 @@ try {
 } finally {
   try { server.kill('SIGKILL'); } catch {}
   try { pushMock.close(); } catch {}
+  try { webPushMock.close(); } catch {}
   try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch {}
   setTimeout(() => process.exit(process.exitCode || 0), 300);
 }
