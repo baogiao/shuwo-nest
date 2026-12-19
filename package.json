@@ -1,6 +1,6 @@
 {
   "name": "nest-app",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "description": "鼠窝 Nest — 哥几个的私人基地：群聊、B站视频在线一起看、领域进展每日速递",
   "type": "module",
   "private": true,

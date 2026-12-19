@@ -1,22 +1,26 @@
 import { db, getMeta, setMeta } from './db.js';
 import { previewChatMessage } from './mipush.js';
 
-export const WEBPUSH_PROVIDERS = ['feishu', 'wecom', 'dingtalk', 'wxpusher', 'custom'];
+export const WEBPUSH_PROVIDERS = ['feishu', 'wecom', 'dingtalk', 'wxpusher', 'pushplus', 'custom'];
 export const WEBPUSH_PROVIDER_NAMES = {
   feishu: '飞书群机器人',
   wecom: '企业微信群机器人',
   dingtalk: '钉钉群机器人',
   wxpusher: 'WxPusher',
+  pushplus: 'PushPlus（微信通知）',
   custom: '通用 Webhook'
 };
 
 const DEFAULT_WXPUSHER_API = 'https://wxpusher.zjiecode.com/api/send/message';
+const DEFAULT_PUSHPLUS_API = 'https://www.pushplus.plus/send';
 const CONFIG_KEYS = [
   'webpush.enabled',
   'webpush.provider',
   'webpush.url',
   'webpush.app_token',
   'webpush.topic_ids',
+  'webpush.pushplus_token',
+  'webpush.pushplus_topic',
   'webpush.when'
 ];
 const META_KEYS = [...CONFIG_KEYS, 'webpush.updated_at', 'webpush.updated_by', 'webpush.source'];
@@ -57,6 +61,8 @@ export function readWebPushConfig() {
     url: clean(getMeta('webpush.url', ''), 500),
     appToken: clean(getMeta('webpush.app_token', ''), 200),
     topicIds,
+    pushplusToken: clean(getMeta('webpush.pushplus_token', ''), 200),
+    pushplusTopic: clean(getMeta('webpush.pushplus_topic', ''), 80),
     when: getMeta('webpush.when', 'fallback') === 'always' ? 'always' : 'fallback',
     updatedAt: Math.max(0, Number(getMeta('webpush.updated_at', '0')) || 0),
     updatedBy: clean(getMeta('webpush.updated_by', ''), 40),
@@ -68,6 +74,7 @@ export function isWebPushConfigured(cfg = readWebPushConfig()) {
   if (!cfg?.enabled) return false;
   if (!WEBPUSH_PROVIDERS.includes(cfg.provider)) return false;
   if (cfg.provider === 'wxpusher') return !!(cfg.appToken && Array.isArray(cfg.topicIds) && cfg.topicIds.length);
+  if (cfg.provider === 'pushplus') return !!(cfg.pushplusToken && cfg.pushplusTopic);
   return /^https?:\/\//i.test(String(cfg.url || ''));
 }
 
@@ -79,9 +86,11 @@ export function webPushStatus() {
     enabled: cfg.enabled,
     provider: cfg.provider,
     providerName: WEBPUSH_PROVIDER_NAMES[cfg.provider] || cfg.provider,
-    url: cfg.provider === 'wxpusher' ? '' : cfg.url,
+    url: cfg.provider === 'wxpusher' || cfg.provider === 'pushplus' ? '' : cfg.url,
     hasToken: !!cfg.appToken,
     topicIds: cfg.topicIds,
+    hasPushPlusToken: !!cfg.pushplusToken,
+    pushplusTopic: cfg.pushplusTopic,
     when: cfg.when,
     updatedAt: cfg.updatedAt,
     updatedBy: cfg.updatedBy,
@@ -106,6 +115,8 @@ export function saveWebPushConfig(input = {}, user = null) {
   let url = '';
   let appToken = '';
   let topicIds = [];
+  let pushplusToken = '';
+  let pushplusTopic = '';
 
   if (provider === 'wxpusher') {
     appToken = clean(input.appToken, 200) || (prev.provider === 'wxpusher' ? prev.appToken : '');
@@ -114,6 +125,12 @@ export function saveWebPushConfig(input = {}, user = null) {
     if (!appToken) throw new Error('请填写 WxPusher 应用的 appToken（以 AT_ 开头）');
     if (!/^AT_[A-Za-z0-9_-]+$/.test(appToken)) throw new Error('WxPusher appToken 格式不对，应该以 AT_ 开头');
     if (!topicIds.length) throw new Error('请填写至少一个 WxPusher 主题 ID（topicId，纯数字）');
+  } else if (provider === 'pushplus') {
+    pushplusToken = clean(input.pushplusToken, 200) || (prev.provider === 'pushplus' ? prev.pushplusToken : '');
+    pushplusTopic = clean(input.pushplusTopic, 80) || (prev.provider === 'pushplus' ? prev.pushplusTopic : '');
+    if (!pushplusToken) throw new Error('请填写 PushPlus 的 token（pushplus.plus 后台复制）');
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(pushplusToken)) throw new Error('PushPlus token 格式不对，检查是否复制完整');
+    if (!pushplusTopic) throw new Error('请填写 PushPlus 群组编码（topic，一对多消息里的群组编码）');
   } else {
     const rawUrl = input.url !== undefined && input.url !== null && String(input.url).trim()
       ? input.url
@@ -143,6 +160,8 @@ export function saveWebPushConfig(input = {}, user = null) {
   setMeta('webpush.url', url);
   setMeta('webpush.app_token', appToken);
   setMeta('webpush.topic_ids', JSON.stringify(topicIds));
+  setMeta('webpush.pushplus_token', pushplusToken);
+  setMeta('webpush.pushplus_topic', pushplusTopic);
   setMeta('webpush.when', when);
   setMeta('webpush.updated_at', String(updatedAt));
   setMeta('webpush.updated_by', updatedBy);
@@ -188,6 +207,14 @@ export function buildWebPushPayload(config, { title = '', text = '', summary = '
         topicIds: config.topicIds,
         verifyPayType: 0
       };
+    case 'pushplus':
+      return {
+        token: config.pushplusToken,
+        title: t,
+        content: body || t,
+        topic: config.pushplusTopic,
+        template: 'txt'
+      };
     case 'custom':
     default:
       return { title: t, text: body, content: fullText, provider: 'nest', source: 'nest' };
@@ -232,11 +259,22 @@ function checkResponseOk(provider, status, resOk, data, rawText) {
     }
     return;
   }
+  if (provider === 'pushplus') {
+    if (Number(data.code) !== 200) {
+      const msg = extractErrorText(data, rawText);
+      const hint = Number(data.code) === 905 ? '（PushPlus 要求先完成实名认证）' : '';
+      throw new Error(`PushPlus 推送失败：${msg}${hint}${data.code !== undefined ? ` (${data.code})` : ''}`);
+    }
+    return;
+  }
 }
 
 function webPushEndpoint(config) {
   if (config.provider === 'wxpusher') {
     return clean(process.env.NEST_WXPUSHER_API_URL, 500) || DEFAULT_WXPUSHER_API;
+  }
+  if (config.provider === 'pushplus') {
+    return clean(process.env.NEST_PUSHPLUS_API_URL, 500) || DEFAULT_PUSHPLUS_API;
   }
   return config.url;
 }

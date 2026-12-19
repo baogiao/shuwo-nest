@@ -1614,6 +1614,8 @@ export async function pushWebPushConfig(user, action, config) {
         url: config.url,
         appToken: config.appToken,
         topicIds: config.topicIds,
+        pushplusToken: config.pushplusToken,
+        pushplusTopic: config.pushplusTopic,
         when: config.when,
         enabled: true,
         updatedAt: Number(config.updatedAt) || Date.now(),

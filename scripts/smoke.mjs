@@ -72,6 +72,10 @@ const webPushMock = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (req.url.startsWith('/feishu')) res.end(JSON.stringify({ code: 0, msg: 'success' }));
     else if (req.url.startsWith('/wxpusher')) res.end(JSON.stringify({ code: 1000, msg: '处理成功', data: [{ topicId: 123, code: 1000, status: '创建发送任务成功' }] }));
+    else if (req.url.startsWith('/pushplus')) {
+      if (json?.topic === 'shuwo-fail') res.end(JSON.stringify({ code: 905, msg: '用户未实名认证' }));
+      else res.end(JSON.stringify({ code: 200, msg: '请求成功', data: 'mock-flow-1' }));
+    }
     else if (req.url.startsWith('/fail')) res.end(JSON.stringify({ errcode: 93000, errmsg: 'invalid webhook' }));
     else res.end(JSON.stringify({ errcode: 0, errmsg: 'ok' }));
   });
@@ -86,7 +90,8 @@ const server = spawn(process.execPath, ['server/index.js'], {
     NEST_DATA_DIR: DATA_DIR,
     NEST_NO_AUTO_FETCH: '1',
     NEST_MIPUSH_API_URL: `http://127.0.0.1:${MOCK_PUSH_PORT}/v3/message/alias`,
-    NEST_WXPUSHER_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/wxpusher`
+    NEST_WXPUSHER_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/wxpusher`,
+    NEST_PUSHPLUS_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/pushplus`
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -312,6 +317,34 @@ try {
     'WxPusher 推送载荷正确');
   ok(webhooks[0]?.url === '/wxpusher', 'WxPusher 走单独的消息接口');
   ok(String(wxPayload.summary || '').length <= 100 && String(wxPayload.content || '').includes('鼠窝 Nest'), 'WxPusher 摘要长度与正文正确');
+
+  // PushPlus（微信通知）：配置校验、群组 topic、测试/群聊触发、未实名提示
+  const wpBadPp1 = await req('POST', '/webpush/config', { token, body: { provider: 'pushplus', pushplusToken: 'bad', pushplusTopic: 'shuwo-group' } });
+  ok(wpBadPp1.status === 400, 'PushPlus 非法 token 被拒');
+  const wpBadPp2 = await req('POST', '/webpush/config', { token, body: { provider: 'pushplus', pushplusToken: 'pp_test_token_123', pushplusTopic: '' } });
+  ok(wpBadPp2.status === 400, 'PushPlus 缺群组编码被拒');
+  const wpPp = await req('POST', '/webpush/config', { token, body: { provider: 'pushplus', pushplusToken: 'pp_test_token_123', pushplusTopic: 'shuwo-group' } });
+  ok(wpPp.status === 200 && wpPp.data.configured === true && /PushPlus/.test(wpPp.data.providerName || '')
+    && wpPp.data.hasPushPlusToken === true && wpPp.data.pushplusTopic === 'shuwo-group' && !('pushplusToken' in wpPp.data),
+    '保存 PushPlus 配置且不回传 token');
+  webhooks.length = 0;
+  const wpPpTest = await req('POST', '/webpush/test', { token });
+  const ppPayload = webhooks[0]?.json || {};
+  ok(wpPpTest.status === 200 && webhooks.length === 1 && webhooks[0]?.url === '/pushplus'
+    && ppPayload.token === 'pp_test_token_123' && ppPayload.topic === 'shuwo-group'
+    && ppPayload.template === 'txt' && ppPayload.title === '鼠窝 Nest 推送测试'
+    && String(ppPayload.content || '').includes('gby'), 'PushPlus 测试推送载荷正确');
+  webhooks.length = 0;
+  const wpPpMsg = await req('POST', `/rooms/${group.id}/messages`, { token: token2, body: { type: 'text', text: 'PushPlus 微信推送测试' } });
+  await sleep(350);
+  ok(wpPpMsg.status === 200 && webhooks.length === 1 && webhooks[0]?.url === '/pushplus'
+    && webhooks[0]?.json?.topic === 'shuwo-group'
+    && String(webhooks[0]?.json?.content || '').includes('pxj')
+    && String(webhooks[0]?.json?.content || '').includes('PushPlus 微信推送测试'),
+    '群聊发消息触发 PushPlus 微信推送');
+  await req('POST', '/webpush/config', { token, body: { provider: 'pushplus', pushplusToken: 'pp_test_token_123', pushplusTopic: 'shuwo-fail' } });
+  const wpPpFail = await req('POST', '/webpush/test', { token });
+  ok(wpPpFail.status === 502 && /PushPlus 推送失败/.test(wpPpFail.data.error || '') && /实名认证/.test(wpPpFail.data.error || ''), 'PushPlus 未实名错误提示明确');
 
   const wpFailCfg = await req('POST', '/webpush/config', { token, body: { provider: 'wecom', url: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/fail` } });
   const wpFailTest = await req('POST', '/webpush/test', { token });

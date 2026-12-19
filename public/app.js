@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.4.0';
-const APP_VERSION_CODE = 27;
+const APP_VERSION = '3.4.1';
+const APP_VERSION_CODE = 28;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -4194,6 +4194,12 @@ const WEBPUSH_PROVIDER_META = {
     placeholder: '',
     guide: '到 wxpusher.zjiecode.com 后台注册并创建一个应用，再建一个主题：复制应用的 <b>appToken</b> 和主题 ID；把主题的订阅二维码发给哥们扫码订阅。消息会走 WxPusher 的通知通道，不用打开鼠窝、不用挂后台（首次配置需要几分钟，订阅者按提示接收）。'
   },
+  pushplus: {
+    label: 'PushPlus（微信通知）',
+    fieldLabel: '',
+    placeholder: '',
+    guide: '最省事：微信扫码登录 pushplus.plus →「发送消息 → 一对多消息」新建私密群组 → 复制<b>群组编码</b>，再在个人中心复制 <b>token</b>（首次调用接口要按页面提示实名）。把群组二维码发给哥们用微信扫码加入；以后通知直接以「PushPlus 推送加」公众号消息发到微信，不用装新 App、不用挂后台，小米华为手机都一样。'
+  },
   custom: {
     label: '通用 Webhook',
     fieldLabel: 'Webhook 地址',
@@ -4231,9 +4237,9 @@ function webPushCardHtml(me) {
         <label>推送通道</label>
         <select class="input" id="webpush-provider">${providerOptions}</select>
       </div>
-      <div class="mx-field" id="wp-url-field" ${provider === 'wxpusher' ? 'style="display:none"' : ''}>
+      <div class="mx-field" id="wp-url-field" ${provider === 'wxpusher' || provider === 'pushplus' ? 'style="display:none"' : ''}>
         <label id="wp-url-label">${esc(meta.fieldLabel || 'Webhook 地址')}</label>
-        <input class="input" id="webpush-url" value="${esc(provider === 'wxpusher' ? '' : (w.url || ''))}" placeholder="${esc(meta.placeholder || '')}" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input class="input" id="webpush-url" value="${esc(provider === 'wxpusher' || provider === 'pushplus' ? '' : (w.url || ''))}" placeholder="${esc(meta.placeholder || '')}" autocomplete="off" autocapitalize="off" spellcheck="false">
       </div>
       <div class="wp-wx-fields" id="wp-wx-fields" ${provider === 'wxpusher' ? '' : 'style="display:none"'}>
         <div class="mx-field">
@@ -4245,12 +4251,22 @@ function webPushCardHtml(me) {
           <input class="input" id="webpush-topics" value="${esc((w.topicIds || []).join(','))}" placeholder="例如 12345" autocomplete="off" autocapitalize="off" spellcheck="false">
         </div>
       </div>
+      <div class="wp-wx-fields" id="wp-pushplus-fields" ${provider === 'pushplus' ? '' : 'style="display:none"'}>
+        <div class="mx-field">
+          <label>PushPlus token</label>
+          <input class="input" id="webpush-pushplus-token" type="password" placeholder="${w.hasPushPlusToken ? '已保存，不改就留空' : 'pushplus.plus 后台复制的 token'}" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="mx-field">
+          <label>群组编码（topic）</label>
+          <input class="input" id="webpush-pushplus-topic" value="${esc(w.pushplusTopic || '')}" placeholder="一对多消息里新建群组的群组编码" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+      </div>
       <label class="push-check">
         <input type="checkbox" id="webpush-always" ${w.when === 'always' ? 'checked' : ''}>
         <span>同时发送：即使小米推送成功也发一份外部通知（默认只在小米推送没配或失败时兜底，避免重复提醒）</span>
       </label>
       <div class="wp-guide" id="webpush-guide">${meta.guide}</div>
-      <div class="mx-hint">保存后会自动通过 Matrix 同步房间发给窝里成员；他们打开鼠窝就会生效，不用自己填。appToken / Webhook 属于敏感信息，只会发到你们自己的私密房间。</div>
+      <div class="mx-hint">保存后会自动通过 Matrix 同步房间发给窝里成员；他们打开鼠窝就会生效，不用自己填。appToken / token / Webhook 属于敏感信息，只会发到你们自己的私密房间。</div>
     </div>` : `
     <div class="wp-guide">${configured
       ? `窝主已经配好 <b>${esc(w.providerName || meta.label)}</b>，这台手机会自动同步配置，不需要你填任何东西。想确认能不能收到通知，点一下「发送测试推送」即可。`
@@ -4260,7 +4276,7 @@ function webPushCardHtml(me) {
     <div class="mx-head">
       <div>
         <h2>🔔 外部离线推送</h2>
-        <div class="sub">借用飞书 / 企业微信 / 钉钉 / WxPusher 的官方通知通道：群里有人发消息，手机锁屏也能收到，不用打开鼠窝、不用挂后台。</div>
+        <div class="sub">借用飞书 / 企业微信 / 钉钉 / PushPlus / WxPusher 的官方通知通道：群里有人发消息，手机锁屏也能收到，不用打开鼠窝、不用挂后台。最省事选 PushPlus，微信里直接收，小米华为手机都一样。</div>
       </div>
       <span class="mx-pill ${statusCls}">${esc(statusText)}</span>
     </div>
@@ -4298,11 +4314,14 @@ function bindWebPushCard(view) {
     const urlInput = $('#webpush-url', card);
     const urlLabel = $('#wp-url-label', card);
     const wxBox = $('#wp-wx-fields', card);
+    const ppBox = $('#wp-pushplus-fields', card);
     const guide = $('#webpush-guide', card);
-    if (urlField) urlField.style.display = p === 'wxpusher' ? 'none' : '';
+    const usesUrl = p !== 'wxpusher' && p !== 'pushplus';
+    if (urlField) urlField.style.display = usesUrl ? '' : 'none';
     if (urlLabel) urlLabel.textContent = meta.fieldLabel || 'Webhook 地址';
     if (urlInput) urlInput.placeholder = meta.placeholder || '';
     if (wxBox) wxBox.style.display = p === 'wxpusher' ? 'flex' : 'none';
+    if (ppBox) ppBox.style.display = p === 'pushplus' ? 'flex' : 'none';
     if (guide) guide.innerHTML = meta.guide;
   };
   providerSelect?.addEventListener('change', syncProviderFields);
@@ -4317,9 +4336,11 @@ function bindWebPushCard(view) {
         method: 'POST',
         body: {
           provider,
-          url: provider === 'wxpusher' ? '' : ($('#webpush-url', card)?.value || ''),
+          url: provider === 'wxpusher' || provider === 'pushplus' ? '' : ($('#webpush-url', card)?.value || ''),
           appToken: provider === 'wxpusher' ? ($('#webpush-token', card)?.value || '') : '',
           topicIds: provider === 'wxpusher' ? ($('#webpush-topics', card)?.value || '') : [],
+          pushplusToken: provider === 'pushplus' ? ($('#webpush-pushplus-token', card)?.value || '') : '',
+          pushplusTopic: provider === 'pushplus' ? ($('#webpush-pushplus-topic', card)?.value || '') : '',
           when: $('#webpush-always', card)?.checked ? 'always' : 'fallback'
         }
       });
