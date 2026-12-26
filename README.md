@@ -17,7 +17,8 @@
 | 表情包 | 支持导入 QQ / 微信表情图片或 GIF（单张 ≤ 6MB，最多 300 个，自动按内容去重），一键发到群聊；Android 端通过 Matrix 媒体上传同步 |
 | 鼠窝影院 | 丢 B 站链接 / BV 号解析标题封面并弹窗在线播放；视频墙、B 站搜索、扫码登录 B 站账号共享 1080P/4K 登录态；在「实用应用 → 片库」进入 |
 | 首页资讯 | 小黑盒热榜（封面、热度、评论数、话题），点条目 App 内弹窗看正文和热评，支持分享到群 |
-| 实用应用 | 片库入口 + 离线科研小工具：参比电极换算（SHE / RHE / SCE / Ag/AgCl / Hg/HgO 等）、溶液配制称量（分子式解析自动取摩尔质量，支持结晶水与纯度折算）、浓度换算与稀释、理论比容量、面容量与倍率 |
+| 实用应用 | 片库入口 + GitHub 开源雷达 + 离线科研小工具：参比电极换算（SHE / RHE / SCE / Ag/AgCl / Hg/HgO 等）、溶液配制称量（分子式解析自动取摩尔质量，支持结晶水与纯度折算）、浓度换算与稀释、理论比容量、面容量与倍率 |
+| GitHub 开源雷达 | 每天 07:00 自动采集 GitHub Trending（日/周/月 + 7 个语言榜）和 Search API 新项目；今日飙升 / 本周黑马 / 本月爆款 / 新项目 / 全部宝藏 / 收藏，按领域、语言、关键词筛选；归档回看往期榜单，App 内看 README 预览与星标轨迹 |
 | 功能意见 | 首页右上角入口，大家提交的修改建议互相可见，实时显示条数，通过 Matrix 房间事件跨设备同步 |
 | 周五夜 | 打卡、预约、反悔通报、照片墙，可作为多人同步数据同步到 Matrix 房间 |
 | 今日进展 | 每天按每人选的领域生成速递：论文（arXiv + OpenAlex）/ 公众号媒体 / 科技资讯；支持领域筛选、关键词、分享到群、自定义 RSS 源、Webhook |
@@ -140,7 +141,8 @@ docker compose up -d --build
 | `RADAR_BIN` | `radar/bin/nest-radar` | 雷达二进制路径 |
 | `BILI_UA` | `NestApp/1.0 ...` | 调 B 站接口的 UA（别改 Mozilla） |
 | `OPENALEX_API_KEY` | 空 | 可选 OpenAlex key |
-| `TZ` | `Asia/Shanghai` | 影响「今天」和推送时间 |
+| `GITHUB_TOKEN` | 空 | 可选 GitHub Token：提高 GitHub Search / 详情 API 额度，不填也能跑（详情 README 会走 raw 回退） |
+| `TZ` | `Asia/Shanghai` | 影响「今天」、推送时间和 GitHub 雷达每日 07:00 自动采集 |
 | `NEST_CA_CERT` | 读 `SSL_CERT_FILE` | 额外信任的根证书 PEM |
 
 ---
@@ -236,6 +238,7 @@ nest/
 │   ├── matrix.js           Matrix 登录/房间/消息/周五夜同步/OTA 事件
 │   ├── fixed-invites.js    固定邀请码账号配置（公网部署请修改）
 │   ├── db.js / seed.js / feeds.js / digest.js / fields.js
+│   ├── github-trending.js  GitHub 开源雷达：每日采集、归档、分类、详情与 README 缓存
 │   ├── ws.js / bus.js / util.js / bilibili.js
 ├── public/                 原生 JS 单页前端（无构建）
 │   ├── app.js / style.css / index.html / vendor/ / icons/
@@ -266,7 +269,7 @@ nest/
 ## 测试
 
 ```bash
-npm test            # JS 语法检查 + 冒烟测试 33 项（自动起临时端口和临时数据目录）
+npm test            # JS 语法检查 + 冒烟测试 85 项（自动起临时端口和临时数据目录）
 npm run radar:test  # Rust 雷达单元测试
 ```
 

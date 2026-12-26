@@ -82,6 +82,103 @@ const webPushMock = http.createServer((req, res) => {
 });
 await new Promise((resolve) => webPushMock.listen(MOCK_WEBPUSH_PORT, '127.0.0.1', resolve));
 
+// GitHub 开源雷达 mock：Trending HTML + Search API + 仓库详情 / README
+const MOCK_GITHUB_PORT = PORT + 3;
+const ghArticle = ({ full, desc, lang, color, stars, forks, period }) => {
+  const [owner, name] = full.split('/');
+  return `<article class="Box-row">
+    <h2 class="h3 lh-condensed"><a href="/${owner}/${name}" class="Link">${owner} / ${name}</a></h2>
+    <p class="col-9 color-fg-muted my-1 tmp-pr-4">${desc}</p>
+    <div class="f6 color-fg-muted mt-2">
+      <span><span class="repo-language-color" style="background-color: ${color}"></span><span itemprop="programmingLanguage">${lang}</span></span>
+      <a href="/${owner}/${name}/stargazers" class="Link"><svg></svg> ${stars}</a>
+      <a href="/${owner}/${name}/forks" class="Link"><svg></svg> ${forks}</a>
+      <span><svg></svg> ${period}</span>
+    </div>
+  </article>`;
+};
+const ghAiDesc = 'AI agent framework &amp; tools';
+const ghDailyHtml = [
+  ghArticle({ full: 'acme/ai-agent', desc: ghAiDesc, lang: 'Python', color: '#3572A5', stars: '18,293', forks: '2,583', period: '950 stars today' }),
+  ghArticle({ full: 'acme/tiny-tool', desc: 'Self-hosted notes and knowledge base', lang: 'TypeScript', color: '#3178c6', stars: '7,400', forks: '320', period: '420 stars today' })
+].join('\n');
+const ghWeeklyHtml = [
+  ghArticle({ full: 'acme/ai-agent', desc: ghAiDesc, lang: 'Python', color: '#3572A5', stars: '18,293', forks: '2,583', period: '3,500 stars this week' }),
+  ghArticle({ full: 'acme/weekly-hit', desc: 'Open source developer CLI toolkit', lang: 'Go', color: '#00ADD8', stars: '9,000', forks: '400', period: '2,100 stars this week' })
+].join('\n');
+const ghMonthlyHtml = ghArticle({ full: 'acme/month-king', desc: 'Fast local search engine', lang: 'Rust', color: '#dea584', stars: '21,000', forks: '800', period: '12,000 stars this month' });
+const ghPythonHtml = ghArticle({ full: 'acme/lab-chem', desc: 'Chemistry lab data analysis toolkit', lang: 'Python', color: '#3572A5', stars: '1,500', forks: '100', period: '88 stars today' });
+const githubMock = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://127.0.0.1');
+  const send = (status, type, body) => {
+    res.writeHead(status, { 'Content-Type': type });
+    res.end(body);
+  };
+  if (u.pathname === '/trending') {
+    const since = u.searchParams.get('since') || 'daily';
+    return send(200, 'text/html', since === 'weekly' ? ghWeeklyHtml : since === 'monthly' ? ghMonthlyHtml : ghDailyHtml);
+  }
+  if (u.pathname.startsWith('/trending/')) {
+    const lang = decodeURIComponent(u.pathname.slice('/trending/'.length));
+    if (lang === 'python') return send(200, 'text/html', ghPythonHtml);
+    const safe = lang.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+    return send(200, 'text/html', ghArticle({
+      full: `mocklang/${safe}-one`,
+      desc: 'Open source developer CLI toolkit',
+      lang: lang === 'jupyter-notebook' ? 'Jupyter Notebook' : lang === 'cpp' ? 'C++' : lang.replace(/\b\w/g, (c) => c.toUpperCase()),
+      color: '#888888',
+      stars: '500',
+      forks: '30',
+      period: '20 stars today'
+    }));
+  }
+  if (u.pathname === '/api/search/repositories') {
+    return send(200, 'application/json', JSON.stringify({
+      items: [{
+        full_name: 'nova/new-agent',
+        html_url: 'https://github.com/nova/new-agent',
+        description: 'New LLM agent runtime',
+        language: 'TypeScript',
+        stargazers_count: 1200,
+        forks_count: 80,
+        open_issues_count: 5,
+        topics: ['llm', 'agent'],
+        license: { spdx_id: 'MIT' },
+        owner: { login: 'nova', avatar_url: 'https://avatars.githubusercontent.com/u/1?v=4' },
+        created_at: '2026-12-10T00:00:00Z',
+        pushed_at: '2026-12-25T00:00:00Z',
+        default_branch: 'main'
+      }]
+    }));
+  }
+  if (u.pathname === '/api/repos/acme/ai-agent') {
+    return send(200, 'application/json', JSON.stringify({
+      full_name: 'acme/ai-agent',
+      name: 'ai-agent',
+      owner: { login: 'acme', avatar_url: 'https://avatars.githubusercontent.com/u/2?v=4' },
+      html_url: 'https://github.com/acme/ai-agent',
+      description: 'AI agent framework & tools',
+      language: 'Python',
+      stargazers_count: 18300,
+      forks_count: 2590,
+      open_issues_count: 42,
+      subscribers_count: 120,
+      license: { spdx_id: 'MIT' },
+      homepage: 'https://example.com',
+      topics: ['ai', 'agent', 'llm'],
+      default_branch: 'main',
+      created_at: '2025-01-01T00:00:00Z',
+      pushed_at: '2026-12-25T00:00:00Z',
+      archived: false
+    }));
+  }
+  if (u.pathname === '/api/repos/acme/ai-agent/readme') {
+    return send(200, 'text/plain; charset=utf-8', '# AI Agent\n\nHello **world** <b>safe</b>\n\n- local\n- fast\n');
+  }
+  return send(404, 'application/json', JSON.stringify({ message: 'Not Found' }));
+});
+await new Promise((resolve) => githubMock.listen(MOCK_GITHUB_PORT, '127.0.0.1', resolve));
+
 const server = spawn(process.execPath, ['server/index.js'], {
   cwd: ROOT,
   env: {
@@ -91,7 +188,10 @@ const server = spawn(process.execPath, ['server/index.js'], {
     NEST_NO_AUTO_FETCH: '1',
     NEST_MIPUSH_API_URL: `http://127.0.0.1:${MOCK_PUSH_PORT}/v3/message/alias`,
     NEST_WXPUSHER_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/wxpusher`,
-    NEST_PUSHPLUS_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/pushplus`
+    NEST_PUSHPLUS_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/pushplus`,
+    NEST_GITHUB_TRENDING_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}`,
+    NEST_GITHUB_API_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}/api`,
+    NEST_GITHUB_TIMEOUT_MS: '5000'
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -367,6 +467,31 @@ try {
   ok(wpCleared.status === 200 && wpCleared.data.configured === false, '清除外部离线推送配置');
   await req('DELETE', '/push/config', { token });
 
+  // GitHub 开源雷达：采集、合并、分类、归档、详情与 README
+  const ghNoauth = await req('GET', '/github/overview');
+  ok(ghNoauth.status === 401, '未登录不能看 GitHub 雷达');
+  const ghEmpty = await req('GET', '/github/overview', { token });
+  ok(ghEmpty.status === 200 && ghEmpty.data.items.length === 0 && ghEmpty.data.schedule?.hour === 7, 'GitHub 雷达初始为空且声明每日采集');
+  const ghRefresh = await req('POST', '/github/refresh', { token: token2 });
+  ok(ghRefresh.status === 200 && ghRefresh.data.ok === true && ghRefresh.data.skipped === false && (ghRefresh.data.overview?.items?.length || 0) >= 5, '手动采集 GitHub 榜单成功（普通成员也可触发）');
+  const ghSkip = await req('POST', '/github/refresh', { token });
+  ok(ghSkip.status === 200 && ghSkip.data.skipped === true && ghSkip.data.retryAfterSec > 0, '10 分钟内重复刷新自动跳过');
+  const ghOv = await req('GET', '/github/overview', { token });
+  const ghItems = ghOv.data.items || [];
+  const ghAi = ghItems.find((x) => x.fullName === 'acme/ai-agent');
+  const ghLab = ghItems.find((x) => x.fullName === 'acme/lab-chem');
+  const ghNew = ghItems.find((x) => x.fullName === 'nova/new-agent');
+  ok(ghAi && ghAi.stars === 18293 && ghAi.starsToday === 950 && ghAi.starsWeek === 3500 && ghAi.forks === 2583 && ghAi.category === 'ai', 'GitHub 日/周榜合并星标与增长值正确');
+  ok(ghLab && ghLab.category === 'science' && ghLab.starsToday === 88, 'GitHub 分语言榜被采集且科研项目自动分类');
+  ok(ghNew && ghNew.isNewProject === true && ghNew.boards.includes('new') && ghNew.stars === 1200, 'GitHub 搜索新项目被采集');
+  ok(ghOv.data.stats.total === ghItems.length && ghOv.data.stats.todayGain > 0 && ghOv.data.dates.length === 1 && ghOv.data.categories.some((c) => c.key === 'ai' && c.count >= 1), 'GitHub 雷达统计与归档日期正确');
+  const ghBadDetail = await req('GET', '/github/detail?repo=bad', { token });
+  ok(ghBadDetail.status === 400, 'GitHub 详情非法仓库名被拒');
+  const ghDetail = await req('GET', '/github/detail?repo=acme/ai-agent', { token });
+  ok(ghDetail.status === 200 && ghDetail.data.repo?.stars >= 18300 && ghDetail.data.history?.length === 1
+    && /<strong>world<\/strong>/.test(ghDetail.data.readmeHtml || '') && !/<b>/.test(ghDetail.data.readmeHtml || ''),
+    'GitHub 详情返回元数据、历史轨迹与安全 README 渲染');
+
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
   ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');
@@ -383,6 +508,7 @@ try {
   try { server.kill('SIGKILL'); } catch {}
   try { pushMock.close(); } catch {}
   try { webPushMock.close(); } catch {}
+  try { githubMock.close(); } catch {}
   try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch {}
   setTimeout(() => process.exit(process.exitCode || 0), 300);
 }

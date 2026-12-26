@@ -20,6 +20,7 @@ const game = await import('./game.js');
 const hardwareMod = await import('./hardware.js');
 const translateMod = await import('./translate.js');
 const feedbackMod = await import('./feedback.js');
+const githubRadar = await import('./github-trending.js');
 const { bus } = await import('./bus.js');
 const { FIXED_INVITES, findFixedInvite, normalizeInviteCode } = await import('./fixed-invites.js');
 const matrixMod = await import('./matrix.js');
@@ -1175,6 +1176,39 @@ app.post(
   })
 );
 
+// ---------- GitHub 开源雷达（每天自动采集 star 飙升项目） ----------
+app.get(
+  '/api/github/overview',
+  auth,
+  wrap(async (req, res) => {
+    res.json(githubRadar.getOverview(req.query.date || ''));
+  })
+);
+
+app.post(
+  '/api/github/refresh',
+  auth,
+  wrap(async (req, res) => {
+    try {
+      res.json(await githubRadar.refreshGithubTrending());
+    } catch (e) {
+      res.status(502).json({ error: e.message || 'GitHub 榜单采集失败' });
+    }
+  })
+);
+
+app.get(
+  '/api/github/detail',
+  auth,
+  wrap(async (req, res) => {
+    try {
+      res.json(await githubRadar.getRepoDetail(req.query.repo, { refresh: req.query.refresh === '1' }));
+    } catch (e) {
+      res.status(e.status || 502).json({ error: e.message || 'GitHub 项目详情拉取失败' });
+    }
+  })
+);
+
 app.post(
   '/api/home/refresh',
   auth,
@@ -1384,6 +1418,7 @@ server.listen(PORT, HOST, () => {
   console.log(`   Rust 雷达: ${feeds.findRadarBin() || '未找到（先 npm run radar:build）'}`);
   if (process.env.NEST_NO_AUTO_FETCH !== '1') warmupFeeds().catch((e) => console.warn('[warmup]', e.message));
   digestMod.startScheduler();
+  githubRadar.startScheduler();
 });
 
 export { app, server };

@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.4.1';
-const APP_VERSION_CODE = 28;
+const APP_VERSION = '3.5.0';
+const APP_VERSION_CODE = 29;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -52,6 +52,22 @@ const state = {
   feedbackSending: false,
   mediaReturnTab: 'chats',
   mediaTrainer: null,
+  githubOverview: null,
+  githubLoading: false,
+  githubError: '',
+  githubDate: '',
+  githubLens: 'daily',
+  githubCategory: 'all',
+  githubLanguage: 'all',
+  githubQuery: '',
+  githubRefreshing: false,
+  githubFavs: (() => {
+    try {
+      const arr = JSON.parse(localStorage.getItem('nest_github_favs') || '[]');
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch { return []; }
+  })(),
+  githubDetailToken: 0,
   typing: {},
   typingSentAt: 0,
   videos: [],
@@ -7302,8 +7318,14 @@ function renderToolsView() {
     <div class="tools-hero">
       <div class="tools-eyebrow">SHUWO TOOLBOX</div>
       <h1>实用应用</h1>
-      <p>片库和科研小工具都搬进来了，全离线计算，手机上随时能用。</p>
+      <p>片库、科研小工具和 GitHub 开源雷达都搬进来了，手机上随时能用。</p>
     </div>
+    <div class="tools-sec-title"><span>开源探索</span><small>每天自动收集</small></div>
+    <button class="tool-card github" id="tool-open-github" type="button">
+      <span class="tool-ico">🐙</span>
+      <span class="tool-main"><strong>GitHub 开源雷达</strong><small>每天收集近期 star 飙升的开源项目，分领域、语言、周期随便翻</small></span>
+      <span class="tool-arrow">›</span>
+    </button>
     <div class="tools-sec-title"><span>影音</span></div>
     <button class="tool-card media" id="tool-open-media" type="button">
       <span class="tool-ico">🎞️</span>
@@ -7321,6 +7343,7 @@ function renderToolsView() {
     state.mediaReturnTab = 'tools';
     switchTab('media');
   });
+  $('#tool-open-github', box)?.addEventListener('click', () => switchTab('github'));
   $$('[data-tool]', box).forEach((b) => b.addEventListener('click', () => openToolModal(b.dataset.tool)));
 }
 
@@ -7680,13 +7703,618 @@ function openFeedbackModal() {
   refreshFeedbackModal();
 }
 
+/* ================= v3.5.0 GitHub 开源雷达 ================= */
+const GITHUB_LENSES = [
+  { key: 'daily', label: '今日飙升' },
+  { key: 'weekly', label: '本周黑马' },
+  { key: 'monthly', label: '本月爆款' },
+  { key: 'new', label: '新项目' },
+  { key: 'all', label: '全部宝藏' },
+  { key: 'saved', label: '我的收藏' }
+];
+
+function githubCatOf(key) {
+  const cats = state.githubOverview?.categories || [];
+  return cats.find((c) => c.key === key) || { key: key || 'other', name: '其他宝藏', emoji: '✨', count: 0 };
+}
+
+function fmtGain(n) {
+  n = Number(n) || 0;
+  if (n >= 10000) return `${(n / 10000).toFixed(1)}万`;
+  return n.toLocaleString('en-US');
+}
+
+function githubLensCount(ov, lens) {
+  const items = ov?.items || [];
+  if (lens === 'daily') return items.filter((it) => (Number(it.starsToday) || 0) > 0).length;
+  if (lens === 'weekly') return items.filter((it) => (Number(it.starsWeek) || 0) > 0).length;
+  if (lens === 'monthly') return items.filter((it) => (Number(it.starsMonth) || 0) > 0).length;
+  if (lens === 'new') return items.filter((it) => it.isNewProject || (it.boards || []).includes('new')).length;
+  if (lens === 'all') return items.length;
+  if (lens === 'saved') {
+    const s = new Set((state.githubFavs || []).map((x) => String(x).toLowerCase()));
+    return items.filter((it) => s.has(String(it.fullName).toLowerCase())).length;
+  }
+  return 0;
+}
+
+function githubShellHtml() {
+  return `<div class="github-page">
+    <header class="gh-hero">
+      <div class="gh-hero-top">
+        <button class="gh-back" id="gh-back-tools" type="button">← 实用应用</button>
+        <div class="gh-hero-actions">
+          <button class="gh-mini-btn" id="gh-random" type="button">🎲 随机开一个</button>
+          <button class="gh-mini-btn primary" id="gh-refresh" type="button">↻ 立即采集</button>
+        </div>
+      </div>
+      <div class="gh-eyebrow"><span class="gh-live-dot"></span> GITHUB OPEN SOURCE RADAR · 每日开源雷达</div>
+      <h1>开源雷达</h1>
+      <p class="gh-sub">每天自动收集 GitHub 上 star 飙升的好项目，日榜 / 周榜 / 月榜 / 新项目分开看，按领域和语言随便翻。</p>
+      <div class="gh-stats" id="gh-stats"></div>
+      <div class="gh-hero-foot">
+        <label class="gh-date-wrap"><span>归档</span><select class="gh-date" id="gh-date"></select></label>
+        <span class="gh-updated" id="gh-updated"></span>
+      </div>
+    </header>
+    <div class="gh-toolbar">
+      <div class="gh-lenses" id="gh-lenses"></div>
+      <div class="gh-search-wrap">
+        <input id="gh-search" placeholder="搜项目 / 领域 / 语言…" autocomplete="off" maxlength="60">
+        <button class="gh-search-clear" id="gh-search-clear" type="button" aria-label="清空搜索">×</button>
+      </div>
+    </div>
+    <div class="gh-filter-scroll">
+      <div class="gh-cats" id="gh-cats"></div>
+    </div>
+    <div class="gh-subbar">
+      <div class="gh-langs" id="gh-langs"></div>
+      <span class="gh-count" id="gh-count"></span>
+    </div>
+    <div class="gh-list" id="gh-list"></div>
+    <footer class="gh-footer" id="gh-footer">数据来自 GitHub Trending（日榜 / 周榜 / 月榜 / 语言榜）与 GitHub Search API；每天北京时间 07:00 自动采集并归档，手动采集 10 分钟内只跑一次。星标增长反映近期热度，不代表项目质量背书。</footer>
+  </div>`;
+}
+
+function renderGithubHead() {
+  const ov = state.githubOverview;
+  const refreshBtn = $('#gh-refresh');
+  if (refreshBtn) {
+    refreshBtn.disabled = state.githubRefreshing;
+    refreshBtn.textContent = state.githubRefreshing ? '采集中…' : '↻ 立即采集';
+  }
+  const stats = $('#gh-stats');
+  if (stats) {
+    const st = ov?.stats || {};
+    const langs = st.languages?.length || 0;
+    const catCount = (ov?.categories || []).filter((c) => c.count > 0).length;
+    const topName = st.topGainer?.fullName ? st.topGainer.fullName.split('/').pop() : '';
+    stats.innerHTML = `
+      <div class="gh-stat"><span>本期收录</span><strong>${ov?.date ? fmtCount(st.total || 0) : '—'}</strong><small>${ov?.date ? esc(ov.date) : '每日自动更新'}</small></div>
+      <div class="gh-stat"><span>今日新增 star</span><strong>${ov?.date ? `+${fmtCount(st.todayGain || 0)}` : '—'}</strong><small>${topName ? `今日榜首 ${esc(topName)}` : '日榜合计'}</small></div>
+      <div class="gh-stat"><span>本周新增 star</span><strong>${ov?.date ? `+${fmtCount(st.weekGain || 0)}` : '—'}</strong><small>周榜项目合计</small></div>
+      <div class="gh-stat"><span>语言 / 领域</span><strong>${ov?.date ? `${langs} / ${catCount}` : '—'}</strong><small>每天 07:00 自动采集</small></div>`;
+  }
+  const dateSel = $('#gh-date');
+  if (dateSel) {
+    const dates = ov?.dates || [];
+    dateSel.innerHTML = dates.length
+      ? dates.map((d) => `<option value="${esc(d.date)}">${esc(d.date)} · ${Number(d.count) || 0} 个${d.date === ov.latestDate ? '（最新）' : ''}</option>`).join('')
+      : '<option value="">还没有归档</option>';
+    dateSel.value = ov?.date || '';
+    dateSel.disabled = !dates.length;
+  }
+  const updated = $('#gh-updated');
+  if (updated) {
+    if (ov?.fetchedAt) {
+      updated.textContent = `${ov.isLatest ? '最新一期' : '往期归档'} · ${fmtRel(ov.fetchedAt)}采集${ov.run?.message ? ' · 部分榜单失败' : ''}`;
+    } else {
+      updated.textContent = state.githubLoading ? '正在读取…' : '还没采集';
+    }
+  }
+}
+
+function getGithubFilteredItems() {
+  const ov = state.githubOverview;
+  if (!ov) return [];
+  let list = [...(ov.items || [])];
+  const lens = state.githubLens;
+  if (lens === 'saved') {
+    const favs = new Set((state.githubFavs || []).map((x) => String(x).toLowerCase()));
+    list = list.filter((it) => favs.has(String(it.fullName).toLowerCase()));
+  } else if (lens === 'daily') {
+    list = list.filter((it) => (Number(it.starsToday) || 0) > 0);
+  } else if (lens === 'weekly') {
+    list = list.filter((it) => (Number(it.starsWeek) || 0) > 0);
+  } else if (lens === 'monthly') {
+    list = list.filter((it) => (Number(it.starsMonth) || 0) > 0);
+  } else if (lens === 'new') {
+    list = list.filter((it) => it.isNewProject || (it.boards || []).includes('new'));
+  }
+  if (state.githubCategory !== 'all') list = list.filter((it) => it.category === state.githubCategory);
+  if (state.githubLanguage !== 'all') list = list.filter((it) => it.language === state.githubLanguage);
+  const q = String(state.githubQuery || '').trim().toLowerCase();
+  if (q) {
+    list = list.filter((it) =>
+      `${it.fullName || ''} ${it.description || ''} ${it.language || ''} ${(it.topics || []).join(' ')} ${githubCatOf(it.category).name}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }
+  if (lens === 'daily') list.sort((a, b) => (Number(b.starsToday) || 0) - (Number(a.starsToday) || 0) || (Number(b.stars) || 0) - (Number(a.stars) || 0));
+  else if (lens === 'weekly') list.sort((a, b) => (Number(b.starsWeek) || 0) - (Number(a.starsWeek) || 0) || (Number(b.stars) || 0) - (Number(a.stars) || 0));
+  else if (lens === 'monthly') list.sort((a, b) => (Number(b.starsMonth) || 0) - (Number(a.starsMonth) || 0) || (Number(b.stars) || 0) - (Number(a.stars) || 0));
+  else if (lens === 'new') list.sort((a, b) => (Number(b.stars) || 0) - (Number(a.stars) || 0));
+  else if (lens === 'saved') list.sort((a, b) => (Number(b.stars) || 0) - (Number(a.stars) || 0));
+  else list.sort((a, b) => ((Number(b.starsToday) || 0) * 3 + (Number(b.starsWeek) || 0)) - ((Number(a.starsToday) || 0) * 3 + (Number(a.starsWeek) || 0)) || (Number(b.stars) || 0) - (Number(a.stars) || 0));
+  return list;
+}
+
+function githubCardHtml(it, idx) {
+  const fav = (state.githubFavs || []).some((x) => String(x).toLowerCase() === String(it.fullName).toLowerCase());
+  const lens = state.githubLens;
+  const cat = githubCatOf(it.category);
+  const desc = it.description ? esc(it.description) : '这个仓库还没写简介，点开看看 README';
+  const avatar = safeUrl(it.avatar);
+  const initial = String(it.owner || '?').slice(0, 1).toUpperCase();
+  const avatarHtml = avatar
+    ? `<img class="gh-avatar" src="${esc(avatar)}" alt="" loading="lazy" data-gh-initial="${esc(initial)}">`
+    : `<span class="gh-avatar gh-av-fallback">${esc(initial)}</span>`;
+  const tags = [
+    `<span class="gh-cat">${cat.emoji} ${esc(cat.name)}</span>`,
+    it.language ? `<span class="gh-lang"><i style="background:${esc(it.languageColor || '#83988c')}"></i>${esc(it.language)}</span>` : '',
+    it.isNewToday ? '<span class="gh-tag new">今日新上榜</span>' : Number(it.daysOnList) > 1 ? `<span class="gh-tag">在榜 ${Number(it.daysOnList)} 天</span>` : '',
+    it.isNewProject || (it.boards || []).includes('new') ? '<span class="gh-tag hot">新项目</span>' : ''
+  ].filter(Boolean).join('');
+  let gain = '';
+  if (lens === 'daily') gain = `<span class="gh-gain">+${fmtGain(it.starsToday)} <small>今日</small></span>`;
+  else if (lens === 'weekly') gain = `<span class="gh-gain">+${fmtGain(it.starsWeek)} <small>本周</small></span>`;
+  else if (lens === 'monthly') gain = `<span class="gh-gain">+${fmtGain(it.starsMonth)} <small>本月</small></span>`;
+  else if (lens === 'new') gain = '<span class="gh-gain">🚀 <small>近 30 天新库</small></span>';
+  else {
+    const parts = [];
+    if ((Number(it.starsToday) || 0) > 0) parts.push(`今日 +${fmtGain(it.starsToday)}`);
+    if ((Number(it.starsWeek) || 0) > 0) parts.push(`本周 +${fmtGain(it.starsWeek)}`);
+    if (!parts.length && (Number(it.starsMonth) || 0) > 0) parts.push(`本月 +${fmtGain(it.starsMonth)}`);
+    gain = parts.slice(0, 2).map((x) => `<span class="gh-gain">${x}</span>`).join('');
+  }
+  const totalStars = Number(it.stars) || 0;
+  const forks = Number(it.forks) || 0;
+  return `<article class="gh-card" data-gh-repo="${esc(it.fullName)}" role="button" tabindex="0">
+    <div class="gh-rank">${String(idx + 1).padStart(2, '0')}</div>
+    ${avatarHtml}
+    <div class="gh-card-main">
+      <div class="gh-card-head">
+        <div class="gh-repo"><span>${esc(it.owner || '')} /</span> <strong>${esc(it.name || it.fullName)}</strong></div>
+        <button class="gh-fav-btn ${fav ? 'on' : ''}" data-gh-fav="${esc(it.fullName)}" type="button" title="${fav ? '取消收藏' : '收藏'}" aria-label="${fav ? '取消收藏' : '收藏'}">${fav ? '★' : '☆'}</button>
+      </div>
+      <p class="gh-desc">${desc}</p>
+      <div class="gh-tags">${tags}</div>
+      <div class="gh-meta">${gain}<span class="gh-total" title="${totalStars} star">⭐ ${fmtCount(totalStars)}</span><span class="gh-fork" title="${forks} fork">⑂ ${fmtCount(forks)}</span></div>
+    </div>
+  </article>`;
+}
+
+function renderGithubFilters() {
+  const ov = state.githubOverview;
+  const lensesEl = $('#gh-lenses');
+  if (lensesEl) {
+    lensesEl.innerHTML = GITHUB_LENSES.map((l) => {
+      const n = githubLensCount(ov, l.key);
+      return `<button class="gh-lens ${state.githubLens === l.key ? 'active' : ''}" data-gh-lens="${l.key}" type="button">${l.label}<small>${n}</small></button>`;
+    }).join('');
+  }
+  const catsEl = $('#gh-cats');
+  if (catsEl) {
+    const cats = ov?.categories || [];
+    const valid = new Set(['all', ...cats.filter((c) => c.count > 0).map((c) => c.key)]);
+    if (!valid.has(state.githubCategory)) state.githubCategory = 'all';
+    const total = ov?.items?.length || 0;
+    catsEl.innerHTML = `<button class="gh-cat-chip ${state.githubCategory === 'all' ? 'active' : ''}" data-gh-cat="all" type="button">全部 ${total}</button>` +
+      cats.filter((c) => c.count > 0).map((c) => `<button class="gh-cat-chip ${state.githubCategory === c.key ? 'active' : ''}" data-gh-cat="${esc(c.key)}" type="button">${c.emoji} ${esc(c.name)} ${c.count}</button>`).join('');
+  }
+  const langsEl = $('#gh-langs');
+  if (langsEl) {
+    const langs = ov?.stats?.languages || [];
+    const valid = new Set(['all', ...langs.map((l) => l.name)]);
+    if (!valid.has(state.githubLanguage)) state.githubLanguage = 'all';
+    langsEl.innerHTML = `<button class="gh-lang-chip ${state.githubLanguage === 'all' ? 'active' : ''}" data-gh-lang="all" type="button">全部语言</button>` +
+      langs.map((l) => `<button class="gh-lang-chip ${state.githubLanguage === l.name ? 'active' : ''}" data-gh-lang="${esc(l.name)}" type="button">${esc(l.name)} ${l.count}</button>`).join('');
+  }
+  const clr = $('#gh-search-clear');
+  if (clr) clr.style.display = state.githubQuery ? '' : 'none';
+  renderGithubList();
+}
+
+function renderGithubList() {
+  const box = $('#gh-list');
+  if (!box) return;
+  const countEl = $('#gh-count');
+  const ov = state.githubOverview;
+  if (!ov) {
+    if (countEl) countEl.textContent = '';
+    if (state.githubLoading) {
+      box.innerHTML = Array.from({ length: 4 }).map(() => '<div class="gh-skel"><div class="sk-line w60"></div><div class="sk-line w85"></div><div class="sk-line w40"></div></div>').join('');
+      return;
+    }
+    if (state.githubError) {
+      box.innerHTML = `<div class="gh-state"><div class="em">📡</div><h3>开源雷达没连上</h3><p>${esc(state.githubError)}</p><button class="btn sm" id="gh-retry" type="button">重新加载</button></div>`;
+      return;
+    }
+    box.innerHTML = `<div class="gh-state"><div class="em">🐙</div><h3>还没有采集数据</h3><p>点一下立即采集，把 GitHub 上 star 飙升的项目搬进窝里。</p><button class="btn sm" id="gh-empty-refresh" type="button">立即采集</button></div>`;
+    return;
+  }
+  const items = getGithubFilteredItems();
+  if (countEl) countEl.textContent = `筛出 ${items.length} / ${(ov.items || []).length} 个`;
+  if (!items.length) {
+    const savedHint = state.githubLens === 'saved' && !(ov.items || []).length;
+    box.innerHTML = `<div class="gh-state"><div class="em">🗂️</div><h3>${state.githubLens === 'saved' ? '还没有收藏' : '没筛到项目'}</h3>
+      <p>${state.githubLens === 'saved' ? '看到感兴趣的项目点一下 ☆，收藏只存在这台设备，下次打开也还在。' : savedHint ? '等第一次采集完成就能看到了。' : '换个周期、领域、语言或关键词试试。'}</p>
+      <button class="btn sm" id="gh-clear-filter" type="button">${state.githubLens === 'saved' ? '去今日飙升逛逛' : '清空筛选'}</button></div>`;
+    return;
+  }
+  box.innerHTML = items.map((it, idx) => githubCardHtml(it, idx)).join('');
+}
+
+function bindGithubEvents(view) {
+  const search = $('#gh-search', view);
+  const clearBtn = $('#gh-search-clear', view);
+  search?.addEventListener('input', () => {
+    state.githubQuery = search.value || '';
+    if (clearBtn) clearBtn.style.display = state.githubQuery ? '' : 'none';
+    renderGithubList();
+  });
+  clearBtn?.addEventListener('click', () => {
+    state.githubQuery = '';
+    if (search) {
+      search.value = '';
+      search.focus();
+    }
+    clearBtn.style.display = 'none';
+    renderGithubList();
+  });
+  $('#gh-date', view)?.addEventListener('change', (e) => loadGithubOverview(e.target.value));
+  $('#gh-back-tools', view)?.addEventListener('click', () => switchTab('tools'));
+  $('#gh-refresh', view)?.addEventListener('click', refreshGithubNow);
+  $('#gh-random', view)?.addEventListener('click', openRandomGithub);
+  view.addEventListener('click', (e) => {
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t) return;
+    const fav = t.closest('[data-gh-fav]');
+    if (fav) {
+      e.stopPropagation();
+      toggleGithubFav(fav.dataset.ghFav);
+      return;
+    }
+    if (t.closest('#gh-empty-refresh') || t.closest('#gh-retry')) {
+      if (state.githubOverview) loadGithubOverview(state.githubDate);
+      else refreshGithubNow();
+      return;
+    }
+    if (t.closest('#gh-clear-filter')) {
+      if (state.githubLens === 'saved') {
+        state.githubLens = 'daily';
+      } else {
+        state.githubCategory = 'all';
+        state.githubLanguage = 'all';
+        state.githubQuery = '';
+        if (search) search.value = '';
+        if (clearBtn) clearBtn.style.display = 'none';
+      }
+      renderGithubFilters();
+      return;
+    }
+    const lens = t.closest('[data-gh-lens]');
+    if (lens) {
+      state.githubLens = lens.dataset.ghLens;
+      renderGithubFilters();
+      return;
+    }
+    const cat = t.closest('[data-gh-cat]');
+    if (cat) {
+      state.githubCategory = cat.dataset.ghCat;
+      renderGithubFilters();
+      return;
+    }
+    const lang = t.closest('[data-gh-lang]');
+    if (lang) {
+      state.githubLanguage = lang.dataset.ghLang;
+      renderGithubFilters();
+      return;
+    }
+    const card = t.closest('[data-gh-repo]');
+    if (card) openGithubDetail(card.dataset.ghRepo);
+  });
+  view.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target instanceof Element ? e.target.closest('[data-gh-repo]') : null;
+    if (card) {
+      e.preventDefault();
+      openGithubDetail(card.dataset.ghRepo);
+    }
+  });
+  view.addEventListener('error', (e) => {
+    const img = e.target;
+    if (img instanceof HTMLImageElement && img.classList.contains('gh-avatar')) githubAvatarFallback(img);
+  }, true);
+}
+
+function githubAvatarFallback(img) {
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains('gh-avatar')) return;
+  const span = document.createElement('span');
+  span.className = img.classList.contains('lg') ? 'gh-avatar lg gh-av-fallback' : 'gh-avatar gh-av-fallback';
+  span.textContent = String(img.dataset.ghInitial || '?').slice(0, 1).toUpperCase();
+  img.replaceWith(span);
+}
+
+function renderGithubView() {
+  const view = $('#view-github');
+  if (!view) return;
+  if (!view.dataset.ready) {
+    view.innerHTML = githubShellHtml();
+    view.dataset.ready = '1';
+    bindGithubEvents(view);
+    const search = $('#gh-search', view);
+    if (search) search.value = state.githubQuery || '';
+  }
+  renderGithubHead();
+  renderGithubFilters();
+}
+
+async function loadGithubOverview(date) {
+  if (state.githubLoading) return;
+  if (date !== undefined) state.githubDate = date || '';
+  state.githubLoading = true;
+  state.githubError = '';
+  if (!state.githubOverview) renderGithubView();
+  try {
+    const qs = state.githubDate ? `?date=${encodeURIComponent(state.githubDate)}` : '';
+    const d = await api(`/github/overview${qs}`);
+    state.githubOverview = d;
+    state.githubDate = d.date || '';
+    state.githubLoading = false;
+    renderGithubView();
+  } catch (e) {
+    state.githubLoading = false;
+    state.githubError = e.message || 'GitHub 雷达加载失败';
+    renderGithubView();
+  }
+}
+
+async function refreshGithubNow() {
+  if (state.githubRefreshing) return;
+  state.githubRefreshing = true;
+  renderGithubHead();
+  try {
+    const d = await api('/github/refresh', { method: 'POST' });
+    if (d.overview) {
+      state.githubOverview = d.overview;
+      state.githubDate = d.overview.date || '';
+      state.githubError = '';
+    }
+    if (d.skipped) {
+      const mins = Math.max(1, Math.ceil((Number(d.retryAfterSec) || 0) / 60));
+      toast(`刚采集过，约 ${mins} 分钟后再刷新`);
+    } else {
+      const total = d.overview?.stats?.total || 0;
+      toast(d.warnings?.length ? `已采集 ${total} 个项目（部分榜单失败）` : `已采集 ${total} 个项目`);
+    }
+  } catch (e) {
+    toast(e.message || '采集失败，稍后再试', true);
+  }
+  state.githubRefreshing = false;
+  renderGithubView();
+}
+
+function openRandomGithub() {
+  let items = getGithubFilteredItems();
+  if (!items.length) items = state.githubOverview?.items || [];
+  if (!items.length) {
+    toast('还没采集到项目，先点立即采集');
+    return;
+  }
+  const pick = items[Math.floor(Math.random() * items.length)];
+  if (pick?.fullName) openGithubDetail(pick.fullName);
+}
+
+function saveGithubFavs() {
+  try {
+    localStorage.setItem('nest_github_favs', JSON.stringify(state.githubFavs || []));
+  } catch {}
+}
+
+function toggleGithubFav(fullName) {
+  const target = String(fullName || '');
+  if (!target) return;
+  const idx = (state.githubFavs || []).findIndex((x) => String(x).toLowerCase() === target.toLowerCase());
+  let added = false;
+  if (idx >= 0) state.githubFavs.splice(idx, 1);
+  else {
+    state.githubFavs.push(target);
+    added = true;
+  }
+  saveGithubFavs();
+  renderGithubFilters();
+  const detailBtn = $('#ghd-fav');
+  if (detailBtn) {
+    const on = added;
+    detailBtn.textContent = on ? '★ 已收藏' : '☆ 收藏';
+    detailBtn.classList.toggle('on', on);
+  }
+  toast(added ? '已收藏，下次刷新还在' : '已取消收藏');
+}
+
+function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  return new Promise((resolve, reject) => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      ok ? resolve() : reject(new Error('copy failed'));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function githubDetailHistoryHtml(history) {
+  const list = Array.isArray(history) ? history : [];
+  if (!list.length) return '';
+  if (list.length === 1) {
+    const h = list[0];
+    return `<div class="ghd-history"><div class="ghd-history-head"><span>星标轨迹</span><small>已记录 1 天 · 明天继续累积</small></div>
+      <div class="ghd-history-single">${esc(h.date)} · ⭐ ${fmtCount(h.stars)}${h.starsToday ? ` · 当日 +${fmtGain(h.starsToday)}` : ''}</div></div>`;
+  }
+  const nums = list.map((h) => Number(h.stars) || 0);
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const span = Math.max(1, max - min);
+  const bars = list.map((h) => {
+    const v = Number(h.stars) || 0;
+    const pct = 18 + Math.round(((v - min) / span) * 82);
+    return `<i class="ghd-bar" style="height:${pct}%" title="${esc(h.date)} · ${v} star"></i>`;
+  }).join('');
+  return `<div class="ghd-history"><div class="ghd-history-head"><span>星标轨迹</span><small>${list.length} 天 · ⭐ ${fmtCount(max)}</small></div>
+    <div class="ghd-bars">${bars}</div>
+    <div class="ghd-bar-labels"><span>${esc(String(list[0].date || '').slice(5))}</span><span>${esc(String(list[list.length - 1].date || '').slice(5))}</span></div></div>`;
+}
+
+function githubDetailBodyHtml(fullName, local, payload = {}) {
+  const data = payload.data || null;
+  const repo = { ...(local || {}), ...(data?.repo || {}) };
+  const loading = Boolean(payload.loading);
+  const error = payload.error || '';
+  const cat = githubCatOf(repo.category);
+  const fav = (state.githubFavs || []).some((x) => String(x).toLowerCase() === String(fullName).toLowerCase());
+  const url = safeUrl(repo.url) || `https://github.com/${fullName}`;
+  const avatar = safeUrl(repo.avatar);
+  const initial = String(repo.owner || fullName.split('/')[0] || '?').slice(0, 1).toUpperCase();
+  const avatarHtml = avatar
+    ? `<img class="gh-avatar lg" src="${esc(avatar)}" alt="" loading="lazy" data-gh-initial="${esc(initial)}">`
+    : `<span class="gh-avatar lg gh-av-fallback">${esc(initial)}</span>`;
+  const tags = [
+    `<span class="gh-cat">${cat.emoji} ${esc(cat.name)}</span>`,
+    repo.language ? `<span class="gh-lang"><i style="background:${esc(repo.languageColor || '#83988c')}"></i>${esc(repo.language)}</span>` : '',
+    repo.isNewProject || (repo.boards || []).includes('new') ? '<span class="gh-tag hot">新项目</span>' : '',
+    Number(repo.daysOnList) > 1 ? `<span class="gh-tag">在榜 ${Number(repo.daysOnList)} 天</span>` : ''
+  ].filter(Boolean).join('');
+  let html = `<div class="ghd-top">
+    ${avatarHtml}
+    <div class="ghd-title-wrap">
+      <div class="ghd-repo"><span>${esc(repo.owner || fullName.split('/')[0])} /</span> <strong>${esc(repo.name || fullName.split('/')[1] || '')}</strong></div>
+      <p class="ghd-desc">${repo.description ? esc(repo.description) : '这个仓库还没写简介，看看下面的 README。'}</p>
+      <div class="gh-tags" style="margin-top:7px">${tags}</div>
+    </div>
+  </div>
+  <div class="ghd-actions">
+    <a class="btn sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">在 GitHub 打开 ↗</a>
+    <button class="btn ghost sm ${fav ? 'on' : ''}" id="ghd-fav" type="button">${fav ? '★ 已收藏' : '☆ 收藏'}</button>
+    <button class="btn ghost sm" id="ghd-copy" data-url="${esc(url)}" type="button">复制地址</button>
+  </div>`;
+  if (loading) {
+    return html + `<div class="ghd-loading"><span class="spinner"></span> 正在拉取仓库详情和 README…</div>
+      <div class="ghd-loading"><span class="sk-line" style="width:70%"></span></div>`;
+  }
+  if (error && !data) {
+    return html + `<div class="ghd-note err">${esc(error)}</div>
+      <div class="ghd-actions"><button class="btn sm" id="ghd-retry" type="button">重试</button></div>`;
+  }
+  if (data) {
+    const stars = Number(repo.stars) || 0;
+    const forks = Number(repo.forks) || 0;
+    const openIssues = Number(repo.openIssues) || 0;
+    const week = Number(repo.starsWeek) || 0;
+    const month = Number(repo.starsMonth) || 0;
+    const periodVal = week && month ? `+${fmtGain(week)} / +${fmtGain(month)}` : week ? `+${fmtGain(week)}` : month ? `+${fmtGain(month)}` : '—';
+    const periodLabel = week && month ? '本周 / 本月' : week ? '本周涨星' : month ? '本月涨星' : '本周 / 本月';
+    const facts = [
+      repo.license ? `<span>📄 ${esc(repo.license)}</span>` : '',
+      safeUrl(repo.homepage) ? `<a href="${esc(safeUrl(repo.homepage))}" target="_blank" rel="noopener noreferrer">🔗 项目官网 ↗</a>` : '',
+      repo.createdAt ? `<span>创建于 ${esc(String(repo.createdAt).slice(0, 10))}</span>` : '',
+      openIssues ? `<span>Issues ${fmtCount(openIssues)}</span>` : '',
+      repo.archived ? '<span>已归档</span>' : ''
+    ].filter(Boolean).join('');
+    const topics = (repo.topics || []).length
+      ? `<div class="ghd-topics">${repo.topics.slice(0, 12).map((tp) => `<span class="ghd-topic">#${esc(tp)}</span>`).join('')}</div>`
+      : '';
+    const historyHtml = githubDetailHistoryHtml(data.history || []);
+    let readme = '';
+    if (data.readmeHtml) {
+      readme = `<div class="ghd-readme-wrap">
+        <div class="ghd-readme-head"><strong>README 预览</strong><span>${data.readmeTruncated ? '前 12000 字' : '仓库原文'}</span></div>
+        <div class="ghd-readme">${data.readmeHtml}</div>
+      </div>`;
+    } else if (data.readmeError) {
+      readme = `<div class="ghd-note err">README 暂时拉不到：${esc(data.readmeError)}</div>`;
+    } else {
+      readme = '<div class="ghd-note">这个仓库没有 README，或者 README 是空的。</div>';
+    }
+    return html + `<div class="ghd-stats">
+      <div><span>总 Star</span><strong title="${stars}">${fmtCount(stars)}</strong></div>
+      <div><span>Forks</span><strong title="${forks}">${fmtCount(forks)}</strong></div>
+      <div><span>今日涨星</span><strong>+${fmtGain(repo.starsToday || 0)}</strong></div>
+      <div><span>${periodLabel}</span><strong>${periodVal}</strong></div>
+    </div>
+    ${facts ? `<div class="ghd-facts">${facts}</div>` : ''}
+    ${historyHtml}${topics}${readme}`;
+  }
+  return html;
+}
+
+function openGithubDetail(fullName) {
+  const local = (state.githubOverview?.items || []).find((it) => String(it.fullName).toLowerCase() === String(fullName).toLowerCase()) || null;
+  const token = ++state.githubDetailToken;
+  openModal(`${modalHead('GitHub 项目')}<div class="modal-body gh-detail-body" id="gh-detail-body">${githubDetailBodyHtml(fullName, local, { loading: true })}</div>`, { cls: 'gh-modal' });
+  const body = $('#gh-detail-body');
+  body?.addEventListener('error', (e) => {
+    const img = e.target;
+    if (img instanceof HTMLImageElement && img.classList.contains('gh-avatar')) githubAvatarFallback(img);
+  }, true);
+  body?.addEventListener('click', (e) => {
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t) return;
+    if (t.closest('#ghd-fav')) {
+      toggleGithubFav(fullName);
+      return;
+    }
+    if (t.closest('#ghd-copy')) {
+      const btn = t.closest('#ghd-copy');
+      copyText(btn?.dataset.url || `https://github.com/${fullName}`)
+        .then(() => toast('仓库地址已复制'))
+        .catch(() => toast('复制失败，手动选中地址吧', true));
+      return;
+    }
+    if (t.closest('#ghd-retry')) openGithubDetail(fullName);
+  });
+  api(`/github/detail?repo=${encodeURIComponent(fullName)}`).then((data) => {
+    if (token !== state.githubDetailToken) return;
+    const bodyNow = $('#gh-detail-body');
+    if (!bodyNow) return;
+    bodyNow.innerHTML = githubDetailBodyHtml(fullName, local, { data });
+    const modal = bodyNow.closest('.modal');
+    if (modal) modal.scrollTop = 0;
+  }).catch((e) => {
+    if (token !== state.githubDetailToken) return;
+    const bodyNow = $('#gh-detail-body');
+    if (!bodyNow) return;
+    bodyNow.innerHTML = githubDetailBodyHtml(fullName, local, { error: e.message || '详情加载失败' });
+  });
+}
+
 /* ================= Tab 切换 & 事件绑定 ================= */
 function switchTab(tab) {
-  if (!['chats', 'video', 'tools', 'media', 'digest', 'me'].includes(tab)) tab = 'chats';
+  if (!['chats', 'video', 'tools', 'github', 'media', 'digest', 'me'].includes(tab)) tab = 'chats';
   const prevTab = state.tab;
   if (tab === 'media' && prevTab !== 'media') state.mediaReturnTab = prevTab || 'me';
   state.tab = tab;
-  $$('.nav-btn[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  const navTab = tab === 'github' ? 'tools' : tab;
+  $$('.nav-btn[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === navTab));
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${tab}`));
   if (tab !== 'chats') document.body.classList.remove('chat-open');
   if (tab === 'video') {
@@ -7694,6 +8322,10 @@ function switchTab(tab) {
     if (!state.biliAccountLoaded) loadBiliAccount().catch(() => {});
   }
   if (tab === 'tools') renderToolsView();
+  if (tab === 'github') {
+    renderGithubView();
+    if (!state.githubOverview && !state.githubLoading) loadGithubOverview(state.githubDate || '');
+  }
   if (tab === 'media') renderMediaView();
   if (tab === 'digest') {
     renderDigest();

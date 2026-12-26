@@ -1,5 +1,14 @@
 # 更新日志
 
+## v3.5.0
+
+- 实用应用新增「GitHub 开源雷达」：每天北京时间 07:00 自动采集 GitHub Trending（日榜 / 周榜 / 月榜 / Python、TypeScript、Rust、Go、JavaScript、Jupyter Notebook、C++ 语言榜）和 GitHub Search API 近 30 天新项目，落本地 SQLite 按天归档，最多保留 120 天
+- 开源雷达支持 6 种玩法：今日飙升（按今日新增 star）、本周黑马、本月爆款、新项目、全部宝藏、我的收藏（本机 localStorage）；可按 AI / 开发工具 / 科研 / 效率 / 自托管 / 影音 / 系统 / 安全 8 个领域、语言、关键词筛选，点「随机开一个」随机发现项目
+- 项目卡片展示总 star、fork、今日 / 本周 / 本月涨星、分类、语言、在榜天数和今日新上榜标记；手动采集 10 分钟内只跑一次，支持按归档日期回看往期榜单
+- 点开项目在 App 内弹窗看详情：star / fork / 涨星统计、每日星标轨迹、topics、license / 官网、GitHub 原始 README 安全渲染预览；GitHub API 限流时自动回退 raw.githubusercontent.com 拉 README，详情缓存 6 小时
+- 新增接口 `GET /api/github/overview`、`POST /api/github/refresh`、`GET /api/github/detail`；冒烟测试新增 10 项 GitHub 雷达用例，总计 85 项
+- 版本号 v3.5.0 / versionCode 29
+
 ## v3.4.1
 
 - 新增「PushPlus（微信通知）」外部离线推送通道：微信里直接收群消息，不用装新 App、不用挂后台、小米华为手机通用；只需 token + 群组编码（topic），支持一对多群组通知
