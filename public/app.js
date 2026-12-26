@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.5.4';
-const APP_VERSION_CODE = 33;
+const APP_VERSION = '3.5.5';
+const APP_VERSION_CODE = 34;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -1067,6 +1067,12 @@ async function openGameDetail(id, force = false) {
     showGameDetail(item, detail, false, '');
   } catch (e) {
     if (state.gameDetailToken !== token) return;
+    const text = item.description || item.summary || '';
+    const blocks = [];
+    if (text) blocks.push({ type: 'text', text });
+    for (const img of (item.imgs || []).slice(0, 4)) {
+      if (safeUrl(img)) blocks.push({ type: 'image', url: img });
+    }
     const fallback = {
       id: gid,
       title: item.title,
@@ -1077,11 +1083,11 @@ async function openGameDetail(id, force = false) {
       comments: item.comments || 0,
       up: item.up || 0,
       topics: item.topics || [],
-      blocks: item.summary ? [{ type: 'text', text: item.summary }] : [],
+      blocks,
       commentList: [],
       url: item.url || `https://www.xiaoheihe.cn/app/bbs/link/${gid}`
     };
-    showGameDetail(item, fallback, false, e.message || '详情暂时拉不到，先看热榜摘要');
+    showGameDetail(item, fallback, false, '');
   }
 }
 
@@ -4784,8 +4790,13 @@ function safeUrl(u) {
   return /^https?:\/\//i.test(String(u || '')) ? String(u) : '';
 }
 
+function mediaImgUrl(u) {
+  const raw = safeUrl(u);
+  return raw ? `/api/media/image?url=${encodeURIComponent(raw)}` : '';
+}
+
 function mediaCardHtml(v) {
-  const thumb = safeUrl(v.thumb);
+  const thumb = mediaImgUrl(v.thumb || v.preview);
   const tags = (v.tags || []).slice(0, 3).map((t) => `<span>${esc(t)}</span>`).join('');
   return `
     <article class="mcard" data-play="${v.id}">
@@ -4913,7 +4924,7 @@ function renderMediaChannels() {
   }
   rail.innerHTML = state.mediaChannels
     .map((c) => {
-      const img = safeUrl(c.image);
+      const img = mediaImgUrl(c.image);
       const active = c.id === state.mediaChannelId && state.mediaMode === 'list';
       return `<button class="mch ${active ? 'active' : ''}" type="button" data-channel="${c.id}">
         <span class="mch-ico">${img ? `<img loading="lazy" src="${esc(img)}" alt="">` : `<i>${esc(String(c.name || '?').slice(0, 1))}</i>`}</span>
@@ -5014,7 +5025,7 @@ function renderMediaContent() {
   }
   const first = state.mediaItems[0];
   const rest = state.mediaItems.slice(1);
-  const bg = safeUrl(first.preview) || safeUrl(first.thumb);
+  const bg = mediaImgUrl(first.thumb) || mediaImgUrl(first.preview);
   const featTags = (first.tags || [])
     .slice(0, 5)
     .map((t) => `<span>${esc(t)}</span>`)
@@ -5154,7 +5165,7 @@ function openChannelPicker() {
     $('#mchp-list').innerHTML = list.length
       ? list
           .map((c) => {
-            const img = safeUrl(c.image);
+            const img = mediaImgUrl(c.image);
             return `<button class="mchp-item ${c.id === state.mediaChannelId && state.mediaMode === 'list' ? 'active' : ''}" type="button" data-ch="${c.id}">
               <span class="mchp-ico">${img ? `<img loading="lazy" src="${esc(img)}" alt="">` : `<i>${esc(String(c.name || '?').slice(0, 1))}</i>`}</span>
               <span class="mchp-info"><strong>${esc(c.name)}</strong><small>${fmtCount(c.total)} 部</small></span>
@@ -5969,7 +5980,7 @@ function openMediaPlayer(resolved, source) {
   const video = { ...source, ...resolved };
   state.mediaPlaying = video;
   const tags = (video.tags || []).map((t) => `<span>${esc(t)}</span>`).join('');
-  const poster = safeUrl(video.preview) || safeUrl(video.thumb);
+  const poster = mediaImgUrl(video.thumb) || mediaImgUrl(video.preview);
   const desc = String(video.description || '').trim();
   root.innerHTML = `
     <div class="mp-overlay" id="mp-overlay">

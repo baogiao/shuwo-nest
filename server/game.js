@@ -5,12 +5,16 @@ import { getMeta, setMeta } from './db.js';
 import { nowISO } from './util.js';
 
 const API_BASE = 'https://api.xiaoheihe.cn';
-const CACHE_KEY = 'xhh_hot_v1';
-const DETAIL_CACHE_KEY = 'xhh_detail_v1_';
+const CACHE_KEY = 'xhh_hot_v2';
+const DETAIL_CACHE_KEY = 'xhh_detail_v2_';
 const HOT_TTL = 15 * 60_000;
-const DETAIL_TTL = 30 * 60_000;
+const DETAIL_TTL = 6 * 3600_000;
+const PARTIAL_DETAIL_TTL = 8 * 60_000;
 const MAX_HOT = 20;
 const MAX_DETAIL_BLOCKS = 260;
+const SEARCH_PATH = '/bbs/app/api/general/search/v1';
+const MAX_STITCH_SEARCHES = 7;
+const SEARCH_COOLDOWN_MS = 10 * 60_000;
 
 const R_CHARSET = 'AB45STUVWZEFGJ6CH01D237IXYPQRKLMN89';
 const RND_KEY = 'Z7mFG4tQp9Ws2LxB8H';
@@ -116,6 +120,11 @@ async function xhhGet(path, extra = {}, timeout = 10_000) {
     });
     if (!res.ok) throw new Error(`小黑盒接口 HTTP ${res.status}`);
     const data = await res.json();
+    if (data?.status === 'show_captcha') {
+      const err = new Error('小黑盒接口触发验证码');
+      err.captcha = true;
+      throw err;
+    }
     if (data?.status === 'failed' || data?.status === 'login') throw new Error(data.msg || '小黑盒接口拒绝请求');
     return data;
   } finally {
@@ -141,12 +150,21 @@ function decodeEntities(s) {
     });
 }
 
+function cleanEmojiCodes(text) {
+  return String(text || '').replace(/\[(?:cube|heygirl|heybox|hh|emoji)[^\]\n]*\]/gi, ' [表情] ');
+}
+
 function stripTags(html) {
-  return decodeEntities(String(html || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
-    .replace(/\[cube_[^\]]+\]/gi, ' [表情] ')
+  return cleanEmojiCodes(decodeEntities(String(html || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')))
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+function imageUrlOf(x) {
+  if (typeof x === 'string') return /^https:\/\//.test(x) ? x : '';
+  const raw = x?.url || x?.src || x?.img || x?.image || '';
+  return /^https:\/\//.test(String(raw)) ? String(raw) : '';
 }
 
 // 把小黑盒帖子里带 HTML 的 text 字段转成安全的文本/图片块，前端按块渲染（不直接 innerHTML 原始 HTML）
@@ -206,15 +224,20 @@ function timeIso(sec) {
 function mapHotItem(x, idx) {
   const linkid = String(x?.linkid || x?.link_id || '').trim();
   if (!/^\d{4,}$/.test(linkid)) return null;
-  const coverRaw = x?.thumbs?.[0] || x?.imgs?.[0] || x?.title_img || x?.thumb || '';
-  const cover = /^https:\/\//.test(String(coverRaw)) ? String(coverRaw) : '';
-  const topics = Array.isArray(x?.topics) ? x.topics.map((t) => String(t?.name || '').trim()).filter(Boolean).slice(0, 2) : [];
+  const rawImgs = Array.isArray(x?.imgs) && x.imgs.length ? x.imgs : (Array.isArray(x?.thumbs) ? x.thumbs : []);
+  const imgs = rawImgs.map(imageUrlOf).filter(Boolean);
+  const uniqueImgs = [...new Set(imgs)];
+  const cover = uniqueImgs[0] || imageUrlOf(x?.title_img) || imageUrlOf(x?.thumb);
+  const topics = Array.isArray(x?.topics) ? x.topics.map((t) => String(t?.name || t || '').trim()).filter(Boolean).slice(0, 2) : [];
+  const description = cleanEmojiCodes(String(x?.description || '').replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim().slice(0, 1200);
   return {
     rank: idx + 1,
     id: linkid,
     title: String(x?.title || '').trim().slice(0, 200),
-    summary: String(x?.description || '').replace(/\[cube_[^\]]+\]/gi, ' [表情] ').trim().slice(0, 180),
+    summary: description.slice(0, 180),
+    description,
     cover,
+    imgs: uniqueImgs.slice(0, 6),
     topics,
     click: Number(x?.click) || 0,
     comments: Number(x?.comment_num) || 0,
@@ -298,17 +321,153 @@ function flattenComments(result, link) {
   return out;
 }
 
-export async function getGameDetail(id, { force = false } = {}) {
-  const linkId = String(id || '').trim();
-  if (!/^\d{4,20}$/.test(linkId)) throw new Error('帖子 ID 不对');
-  const cacheKey = DETAIL_CACHE_KEY + linkId;
-  const cached = readCache(cacheKey);
-  const age = cached?.at ? Date.now() - new Date(cached.at).getTime() : Infinity;
-  if (!force && cached?.detail && age < DETAIL_TTL) return cached.detail;
+let searchBlockedUntil = 0;
+let searchQueue = Promise.resolve();
 
-  let data;
+function searchBlocked() {
+  return Date.now() < searchBlockedUntil;
+}
+
+// 小黑盒搜索接口同时最多一条请求，间隔 320ms；触发验证码后全局冷却 10 分钟
+function queueSearch(fn) {
+  const run = searchQueue.then(fn, fn);
+  searchQueue = run.catch(() => {}).then(() => new Promise((r) => setTimeout(r, 320)));
+  return run;
+}
+
+async function searchLinkInfo(query, linkId, { limit = 12 } = {}) {
+  const q = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (q.length < 2 || searchBlocked()) return null;
+  return queueSearch(async () => {
+    if (searchBlocked()) return null;
+    try {
+      const data = await xhhGet(
+        SEARCH_PATH,
+        {
+          x_app: 'heybox_pc_v2',
+          q,
+          search_type: 'link',
+          offset: '0',
+          limit: String(limit)
+        },
+        9000
+      );
+      const items = Array.isArray(data?.result?.items) ? data.result.items : [];
+      for (const it of items) {
+        const info = it?.info || it;
+        if (String(info?.linkid || info?.link_id || '') === String(linkId)) return info;
+      }
+      return null;
+    } catch (e) {
+      if (e?.captcha) searchBlockedUntil = Date.now() + SEARCH_COOLDOWN_MS;
+      return null;
+    }
+  });
+}
+
+function cleanSearchText(raw) {
+  return cleanEmojiCodes(decodeEntities(String(raw || '').replace(/<\/?em[^>]*>/gi, '').replace(/<[^>]+>/g, '')))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function titleSearchQuery(title) {
+  const s = String(title || '')
+    .replace(/[【】《》「」『』\[\]（）()!！?？:：,，.。·—\-_|/\\]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s.slice(0, 30).trim();
+}
+
+// 把搜索摘要窗口拼到已有正文后面：优先首尾重叠，其次在旧正文中定位新摘要开头
+function mergeArticle(current, snippet) {
+  const cur = String(current || '').replace(/\s+/g, ' ').trim();
+  const sn = String(snippet || '').replace(/\s+/g, ' ').trim();
+  if (!sn) return cur;
+  if (!cur) return sn;
+  if (cur.includes(sn)) return cur;
+  if (sn.includes(cur)) return sn;
+  if (cur.startsWith(sn)) return cur.length >= sn.length ? cur : sn;
+  if (sn.startsWith(cur)) return sn;
+  const maxOverlap = Math.min(cur.length, sn.length, 120);
+  for (let k = maxOverlap; k >= 6; k--) {
+    if (cur.slice(-k) === sn.slice(0, k)) return cur + sn.slice(k);
+  }
+  const head = sn.slice(0, Math.min(14, sn.length));
+  const pos = cur.lastIndexOf(head);
+  if (pos >= 0 && pos + sn.length > cur.length) return cur + sn.slice(cur.length - pos);
+  return cur.length >= sn.length ? cur : sn;
+}
+
+function tailQueryCandidates(article, titleCore) {
+  const cleaned = String(article || '')
+    .replace(/\[[^\]\n]*\]/g, ' ')
+    .replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/g, ' ')
+    .trim();
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [];
+  const n = tokens.length;
+  const tok = (back) => tokens[n - back] || '';
+  const cands = [];
+  const last = tok(1).slice(-12);
+  const prev = tok(2).slice(-12);
+  if (prev && last) cands.push(`${prev} ${last}`);
+  // 尾部最近两个词有时太泛（如“如何领取游戏 在游戏的有效的免费”），
+  // 往前取一组更具体的短语；搜索片段窗口会从这里往后覆盖到文章结尾。
+  const earlierShort = tok(4).slice(-4);
+  const earlierMain = tok(3).slice(-14);
+  if (earlierMain) {
+    if (earlierShort) cands.push(`${earlierShort} ${earlierMain}`);
+    cands.push(earlierMain);
+  }
+  if (last) cands.push(last);
+  if (titleCore && last) {
+    const short = last.slice(-4);
+    if (short && !titleCore.includes(short)) cands.push(`${titleCore} ${short}`);
+  }
+  return [...new Set(cands.map((x) => x.trim()).filter((x) => x.length >= 2))];
+}
+
+function topicsFromInfo(info) {
+  return Array.isArray(info?.topics)
+    ? info.topics.map((t) => String(t?.name || t || '').trim()).filter(Boolean).slice(0, 4)
+    : [];
+}
+
+function splitArticleParagraphs(text) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return [];
+  const parts = [];
+  let buf = '';
+  for (const ch of raw) {
+    buf += ch;
+    const sentenceEnd = '。！？!?'.includes(ch);
+    if ((sentenceEnd && buf.length >= 70) || buf.length >= 190) {
+      parts.push(buf.trim());
+      buf = '';
+    }
+  }
+  if (buf.trim()) parts.push(buf.trim());
+  if (parts.length > 1 && parts[parts.length - 1].length < 18) {
+    parts[parts.length - 2] += parts.pop();
+  }
+  return parts;
+}
+
+function articleBlocks(text, images = []) {
+  const blocks = splitArticleParagraphs(text).map((t) => ({ type: 'text', text: t }));
+  const imgBlocks = [...new Set((images || []).map(imageUrlOf).filter(Boolean))].slice(0, 6).map((url) => ({ type: 'image', url }));
+  if (imgBlocks.length) {
+    const at = blocks.length > 1 ? 1 : blocks.length;
+    blocks.splice(at, 0, ...imgBlocks);
+  }
+  return blocks.slice(0, MAX_DETAIL_BLOCKS);
+}
+
+// 详情接口在匿名请求下基本都会被 show_captcha 拦；能拿到完整正文时优先用（还能带评论）
+async function tryTreeDetail(linkId) {
   try {
-    data = await xhhGet(
+    const data = await xhhGet(
       '/bbs/app/link/tree',
       {
         link_id: linkId,
@@ -319,55 +478,150 @@ export async function getGameDetail(id, { force = false } = {}) {
         x_app: 'heybox_website',
         web_version: '2.5'
       },
-      11_000
+      8000
     );
-  } catch (e) {
-    // 详情接口偶发限流 / 验证码时，退回热榜里已有的摘要，至少点进来有东西看
-    const cachedHot = readCache(CACHE_KEY)?.items?.find((x) => x.id === linkId);
-    if (cachedHot) {
-      return {
-        id: linkId,
-        title: cachedHot.title,
-        summary: cachedHot.summary,
-        author: { username: '小黑盒热榜', avatar: '' },
-        createAt: cachedHot.publishedAt,
-        click: cachedHot.click || 0,
-        comments: cachedHot.comments || 0,
-        up: cachedHot.up || 0,
-        topics: cachedHot.topics || [],
-        blocks: cachedHot.summary ? [{ type: 'text', text: cachedHot.summary }] : [],
-        commentList: [],
-        url: cachedHot.url,
-        warning: '小黑盒详情暂时限流，先显示热榜摘要，稍后再点一次试试'
-      };
-    }
-    throw e;
+    const result = data?.result || {};
+    const link = result.link || {};
+    if (!link || !link.title) return null;
+    const html = parseLinkText(link.text ?? link.content ?? '');
+    const blocks = htmlToBlocks(html);
+    const textLen = blocks.filter((b) => b.type === 'text').reduce((n, b) => n + String(b.text || '').length, 0);
+    if (textLen < 80) return null;
+    const user = link.user || {};
+    const stats = link.stats || {};
+    return {
+      id: linkId,
+      title: String(link.title || '').trim().slice(0, 240),
+      summary: cleanEmojiCodes(String(link.description || '')).trim().slice(0, 220),
+      author: {
+        username: String(user.username || user.nickname || '盒友').trim().slice(0, 40),
+        avatar: imageUrlOf(user.avatar || user.avartar)
+      },
+      createAt: timeIso(link.create_at || link.createAt || link.modify_at),
+      click: Number(link.click ?? stats.click) || 0,
+      comments: Number(link.comment_num ?? stats.comment_num ?? 0) || 0,
+      up: Number(link.up ?? stats.up ?? 0) || 0,
+      topics: Array.isArray(link.topics) ? link.topics.map((t) => String(t?.name || '').trim()).filter(Boolean).slice(0, 4) : [],
+      blocks: blocks.slice(0, MAX_DETAIL_BLOCKS),
+      commentList: flattenComments(result, link),
+      url: `https://www.xiaoheihe.cn/app/bbs/link/${linkId}`
+    };
+  } catch {
+    return null;
   }
-  const result = data?.result || {};
-  const link = result.link || {};
-  if (!link || !link.title) throw new Error(data?.msg || '这篇热榜帖子没找到内容');
-  const html = parseLinkText(link.text ?? link.content ?? '');
-  let blocks = htmlToBlocks(html);
-  if (!blocks.length && link.description) blocks = [{ type: 'text', text: stripTags(link.description) }];
-  const user = link.user || {};
-  const author = {
-    username: String(user.username || '盒友').trim().slice(0, 40),
-    avatar: /^https:\/\//.test(String(user.avatar || user.avartar || '')) ? String(user.avatar || user.avartar) : ''
+}
+
+export async function getGameDetail(id, { force = false } = {}) {
+  const linkId = String(id || '').trim();
+  if (!/^\d{4,20}$/.test(linkId)) throw new Error('帖子 ID 不对');
+  const cacheKey = DETAIL_CACHE_KEY + linkId;
+  const cached = readCache(cacheKey);
+  const cacheTtl = cached?.detail?.partial ? PARTIAL_DETAIL_TTL : DETAIL_TTL;
+  const age = cached?.at ? Date.now() - new Date(cached.at).getTime() : Infinity;
+  if (!force && cached?.detail && age < cacheTtl) return cached.detail;
+
+  let hot = readCache(CACHE_KEY)?.items?.find((x) => x.id === linkId) || null;
+  if (!hot) {
+    try {
+      const fresh = await getGameData();
+      hot = (fresh?.items || []).find((x) => x.id === linkId) || null;
+    } catch {}
+  }
+
+  const direct = await tryTreeDetail(linkId);
+  if (direct) {
+    try { setMeta(cacheKey, JSON.stringify({ at: nowISO(), detail: direct })); } catch {}
+    return direct;
+  }
+
+  let meta = null;
+  let sawInfo = false;
+  let full = cleanSearchText(hot?.description || hot?.summary || '');
+  const seen = new Set();
+  let searchCalls = 0;
+  const takeInfo = (info) => {
+    if (!info) return 0;
+    sawInfo = true;
+    if (!meta) meta = info;
+    else {
+      if (!meta.user && info.user) meta.user = info.user;
+      if (!meta.title && info.title) meta.title = info.title;
+      if ((!meta.topics || !meta.topics.length) && info.topics?.length) meta.topics = info.topics;
+      if (!meta.share_url && info.share_url) meta.share_url = info.share_url;
+    }
+    const before = full.length;
+    full = mergeArticle(full, cleanSearchText(info.description));
+    return full.length - before;
   };
-  const stats = link.stats || {};
+
+  const titleCore = titleSearchQuery(hot?.title || '');
+  const seedQuery = titleCore || linkId;
+  if (searchCalls < MAX_STITCH_SEARCHES && !searchBlocked()) {
+    seen.add(seedQuery);
+    searchCalls++;
+    const info = await searchLinkInfo(seedQuery, linkId);
+    if (info) takeInfo(info);
+  }
+  if (!meta && hot && !seen.has(linkId) && searchCalls < MAX_STITCH_SEARCHES && !searchBlocked()) {
+    seen.add(linkId);
+    searchCalls++;
+    const info = await searchLinkInfo(linkId, linkId);
+    if (info) takeInfo(info);
+  }
+
+  // 搜索摘要每次只给一段窗口：取当前正文尾部关键词继续搜，把同一帖子的后续片段接上
+  for (let round = 0; round < 6; round++) {
+    if (searchCalls >= MAX_STITCH_SEARCHES || searchBlocked()) break;
+    if (!full || full.length > 3000) break;
+    const cands = tailQueryCandidates(full, titleCore).filter((q) => !seen.has(q));
+    if (!cands.length) break;
+    let progressed = false;
+    for (const q of cands.slice(0, 2)) {
+      if (searchCalls >= MAX_STITCH_SEARCHES || searchBlocked()) break;
+      seen.add(q);
+      searchCalls++;
+      const info = await searchLinkInfo(q, linkId);
+      if (!info) continue;
+      const added = takeInfo(info);
+      if (added >= 4) {
+        progressed = true;
+        break;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  const metaTitle = String(meta?.title || hot?.title || '').trim();
+  if (!metaTitle && !full) throw new Error('这篇热榜帖子没找到内容');
+  const user = meta?.user || {};
+  const author = {
+    username: String(user.username || user.nickname || (hot ? '小黑盒热榜' : '盒友')).trim().slice(0, 40),
+    avatar: imageUrlOf(user.avatar || user.avartar || user.avatar_url || user.headimg)
+  };
+  const metaImages = [
+    ...(Array.isArray(meta?.imgs) ? meta.imgs : []),
+    ...(Array.isArray(meta?.thumbs) ? meta.thumbs : [])
+  ].map(imageUrlOf).filter(Boolean);
+  const images = metaImages.length
+    ? metaImages
+    : (hot?.imgs?.length ? hot.imgs : [hot?.cover]).map(imageUrlOf).filter(Boolean);
+  const blocks = articleBlocks(full, images);
+  const partial = !sawInfo || (searchBlocked() && full.length < 260);
+  const createdAtRaw = meta?.create_at || meta?.createAt || meta?.modify_at;
   const detail = {
     id: linkId,
-    title: String(link.title || '').trim().slice(0, 240),
-    summary: String(link.description || '').replace(/\[cube_[^\]]+\]/gi, ' [表情] ').trim().slice(0, 220),
+    title: String(metaTitle || '小黑盒热榜帖子').slice(0, 240),
+    summary: String(full || hot?.summary || '').slice(0, 220),
     author,
-    createAt: timeIso(link.create_at || link.createAt || link.modify_at),
-    click: Number(link.click ?? stats.click) || 0,
-    comments: Number(link.comment_num ?? stats.comment_num ?? 0) || 0,
-    up: Number(link.up ?? stats.up ?? 0) || 0,
-    topics: Array.isArray(link.topics) ? link.topics.map((t) => String(t?.name || '').trim()).filter(Boolean).slice(0, 4) : [],
+    createAt: createdAtRaw ? timeIso(createdAtRaw) : (hot?.publishedAt || nowISO()),
+    click: Number(meta?.click ?? meta?.stats?.click ?? hot?.click) || 0,
+    comments: Number(meta?.comment_num ?? meta?.stats?.comment_num ?? hot?.comments) || 0,
+    up: Number(meta?.up ?? meta?.stats?.up ?? hot?.up) || 0,
+    topics: topicsFromInfo(meta).length ? topicsFromInfo(meta) : (hot?.topics || []),
     blocks,
-    commentList: flattenComments(result, link),
-    url: `https://www.xiaoheihe.cn/app/bbs/link/${linkId}`
+    commentList: [],
+    url: String(meta?.share_url || hot?.url || `https://www.xiaoheihe.cn/app/bbs/link/${linkId}`),
+    partial
   };
   try { setMeta(cacheKey, JSON.stringify({ at: nowISO(), detail })); } catch {}
   return detail;

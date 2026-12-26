@@ -316,3 +316,77 @@ export async function resolveVideo({ id, channel, keyword, page = 1, size = 24 }
   if (!video) throw new Error('没找到这条片子的播放地址，刷新片库再试');
   return video;
 }
+
+
+// ---- 片库图片代理 ----
+// 片库 CDN 对封面/预览返回的是 "data:image/jpg;base64,..." 文本而不是二进制图片，
+// WebView 直接 <img src> 会全部加载失败。服务端统一抓取、解码后按真实图片字节回给前端。
+const IMAGE_HOST_SUFFIX = 'n123dx.xyz';
+const IMAGE_CACHE = new Map();
+const IMAGE_TIMEOUT_MS = 12000;
+const IMAGE_MAX_BYTES = 12 * 1024 * 1024;
+
+function isAllowedImageHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === IMAGE_HOST_SUFFIX || h.endsWith('.' + IMAGE_HOST_SUFFIX);
+}
+
+export async function fetchMediaImage(rawUrl) {
+  let target;
+  try {
+    target = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('图片地址不对');
+  }
+  if (target.protocol !== 'https:' || !isAllowedImageHost(target.hostname)) {
+    throw new Error('不支持这个图片源');
+  }
+  const hit = IMAGE_CACHE.get(target.href);
+  if (hit && Date.now() < hit.exp) return hit.val;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), IMAGE_TIMEOUT_MS);
+  try {
+    const res = await fetch(target.href, {
+      headers: {
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Referer: 'http://127.0.0.1/',
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'
+      },
+      signal: ctrl.signal
+    });
+    if (!res.ok) throw new Error(`片库图片 HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > IMAGE_MAX_BYTES) throw new Error('片库图片数据异常');
+    let type = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    let bytes = buf;
+    const head = buf.subarray(0, 64).toString('utf8');
+    const dataMatch = /^data:image\/([a-z0-9.+-]+);base64,/i.exec(head);
+    if (dataMatch) {
+      const text = buf.toString('utf8').trim();
+      const comma = text.indexOf(',');
+      if (comma < 0) throw new Error('片库图片数据异常');
+      bytes = Buffer.from(text.slice(comma + 1).replace(/\s+/g, ''), 'base64');
+      const sub = dataMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataMatch[1].toLowerCase();
+      type = `image/${sub}`;
+    }
+    if (!bytes.length) throw new Error('片库图片解码失败');
+    if (!type.startsWith('image/')) {
+      if (bytes[0] === 0xff && bytes[1] === 0xd8) type = 'image/jpeg';
+      else if (bytes.subarray(0, 4).toString() === 'RIFF') type = 'image/webp';
+      else if (bytes[0] === 0x89 && bytes[1] === 0x50) type = 'image/png';
+      else if (bytes.subarray(0, 4).toString() === 'GIF8') type = 'image/gif';
+      else throw new Error('片库图片格式不支持');
+    }
+    if (bytes.length > IMAGE_MAX_BYTES) throw new Error('片库图片太大');
+    const val = { type, bytes };
+    if (IMAGE_CACHE.size > 180) IMAGE_CACHE.clear();
+    IMAGE_CACHE.set(target.href, { val, exp: Date.now() + 30 * 60_000 });
+    return val;
+  } catch (e) {
+    if (e?.name === 'AbortError') throw new Error('片库图片超时');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}

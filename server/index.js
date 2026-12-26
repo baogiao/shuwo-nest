@@ -1278,6 +1278,22 @@ app.get(
   })
 );
 
+// 片库封面/频道图代理：CDN 返回 data:image/...;base64 文本，这里解码成真实图片字节
+// 不挂 auth：<img> 加载不会带 Authorization 头；仅允许 n123dx.xyz 及其子域，避免 SSRF
+app.get(
+  '/api/media/image',
+  wrap(async (req, res) => {
+    try {
+      const img = await media.fetchMediaImage(req.query.url);
+      res.setHeader('Content-Type', img.type);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(img.bytes);
+    } catch (e) {
+      res.status(502).json({ error: e.message || '片库图片加载失败' });
+    }
+  })
+);
+
 app.get(
   '/api/media/list',
   auth,
