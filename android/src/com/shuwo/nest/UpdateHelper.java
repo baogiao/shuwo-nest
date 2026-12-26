@@ -95,7 +95,9 @@ public class UpdateHelper {
         IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
-                activity.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                // DownloadManager 的完成广播由系统下载组件发出；Android 13+ 用 NOT_EXPORTED 会漏收，
+                // 导致下载停在 100% 不进入校验/安装。广播里只取 downloadId，后续仍会查系统下载库并校验 SHA-256。
+                activity.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
             } else {
                 activity.registerReceiver(receiver, filter);
             }
@@ -234,6 +236,17 @@ public class UpdateHelper {
                 }
             } else if (PHASE_INSTALLING.equals(phase)) {
                 downloaded = total;
+            }
+            // 双保险：即使系统完成广播漏收，前端每 600ms 轮询进度时也会在这里接手校验并拉起安装器
+            boolean needVerify = resumed
+                    && (PHASE_DOWNLOADING.equals(phase) || PHASE_VERIFYING.equals(phase))
+                    && status == DownloadManager.STATUS_SUCCESSFUL
+                    && downloadId > 0;
+            if (needVerify) {
+                startVerify(downloadId);
+                if (PHASE_DOWNLOADING.equals(outPhase)) {
+                    outPhase = PHASE_VERIFYING;
+                }
             }
             int pct = -1;
             if (PHASE_VERIFYING.equals(outPhase) || PHASE_INSTALLING.equals(outPhase)) {
@@ -450,13 +463,27 @@ public class UpdateHelper {
         if (uri == null) {
             return false;
         }
+        boolean launched = false;
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, MIME);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.setClipData(ClipData.newRawUri("apk", uri));
             activity.startActivity(intent);
+            launched = true;
         } catch (Exception e) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+                intent.setDataAndType(uri, MIME);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                intent.setClipData(ClipData.newRawUri("apk", uri));
+                intent.putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true);
+                activity.startActivity(intent);
+                launched = true;
+            } catch (Exception ignored) {
+            }
+        }
+        if (!launched) {
             return false;
         }
         prefs.edit()

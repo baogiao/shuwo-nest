@@ -1,5 +1,12 @@
 # 更新日志
 
+## v3.5.4
+
+- 修复 Android 13+ 下载完成后不自动弹出系统安装器：`DownloadManager.ACTION_DOWNLOAD_COMPLETE` 广播改用 `RECEIVER_EXPORTED` 注册（`RECEIVER_NOT_EXPORTED` 在小米 / 华为新系统会漏收，下载停在 100%）
+- `getDownloadStatus` 增加轮询兜底：前端每 600ms 查进度时，一旦发现系统下载状态为成功就直接触发校验并拉起安装器，不再单靠广播
+- `launchInstaller` 增加 `ACTION_INSTALL_PACKAGE` 回退；校验完成后自动调起系统安装器，取消或安装返回后仍只触发一次，不重复弹窗
+- 版本号 v3.5.4 / versionCode 33
+
 ## v3.5.3
 
 - 群聊里分享的小黑盒链接改为站内直达：全局点击拦截所有 `http/https` 链接，`xiaoheihe.cn/app/bbs/link/<id>` 直接打开鼠窝内置小黑盒详情弹窗，不再跳系统浏览器；详情限流时弹窗里提供「内置网页」入口
