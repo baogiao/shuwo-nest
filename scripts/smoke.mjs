@@ -9,6 +9,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import WebSocket from 'ws';
+import { decodeImageBytes } from '../server/media.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.SMOKE_PORT || 8791);
@@ -271,6 +272,65 @@ const mediaMock = http.createServer((req, res) => {
 });
 await new Promise((resolve) => mediaMock.listen(MOCK_MEDIA_PORT, '127.0.0.1', resolve));
 
+// 黑料网 mock：网页频道 / archives 详情 / 明文搜索接口
+const MOCK_HLW_PORT = PORT + 5;
+const hlwMock = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (chunk) => (raw += chunk));
+  req.on('end', () => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, type, body) => {
+      res.writeHead(status, { 'Content-Type': type });
+      res.end(body);
+    };
+    if (u.pathname === '/fczq/' || u.pathname === '/fczq/page/2/') {
+      const page = u.pathname.includes('/page/2/') ? 2 : 1;
+      const firstId = page === 1 ? 132384 : 132261;
+      const secondId = page === 1 ? 132259 : 132232;
+      const html = `<!doctype html><html><body>
+        <div class="video-item"><a href="/archives/${firstId}/"><img z-image-loader-url="https://pic.biacea.cn/upload_01/test.png"><h3 class="title">测试黑料 ${firstId}</h3></a></div>
+        <div class="video-item"><a href="/archives/${secondId}/"><img z-image-loader-url="https://pic.biacea.cn/upload_01/test2.png"><h3 class="title">测试黑料副条</h3></a></div>
+        <script>window.v3HomePage = { currentPage: ${page}, totalPage: 512, slug: "fczq" }</script>
+      </body></html>`;
+      return send(200, 'text/html; charset=utf-8', html);
+    }
+    if (u.pathname === '/archives/132384/' || u.pathname === '/archives/132261/') {
+      const cfg = {
+        video: {
+          url: 'https://op.orwebn.cn/demo.m3u8?auth_key=mock',
+          pic: 'https://pic.biacea.cn/upload_01/test.jpg',
+          urls: [{ url: 'https://op.orwebn.cn/demo.m3u8?auth_key=mock' }]
+        }
+      };
+      const html = `<!doctype html><html><head><meta name="description" content="测试黑料简介"><title>测试黑料标题-黑料网</title></head><body>
+        <h1 class="detail-title">测试黑料标题</h1><time datetime="2026-12-26">2026-12-26</time>
+        <div class="dplayer" data-video_tag_name="快手,吃瓜" data-video_type_name="反差专区" data-video_duration="88" config='${JSON.stringify(cfg)}'></div>
+      </body></html>`;
+      return send(200, 'text/html; charset=utf-8', html);
+    }
+    if (u.pathname === '/archives/132999/') return send(200, 'text/html; charset=utf-8', '<html><body>no video</body></html>');
+    if (u.pathname === '/index/search_article' && req.method === 'POST') {
+      const form = new URLSearchParams(raw);
+      if (form.get('word') !== '测试黑料') {
+        return send(200, 'application/json', JSON.stringify({ code: 0, data: { list: [], cur_page: 1, total_page: 1, limit: 10, count: 0 } }));
+      }
+      return send(200, 'application/json', JSON.stringify({
+        code: 0,
+        data: {
+          list: [
+            { id: 132999, title: '无视频条目', thumb: 'https://pic.biacea.cn/upload_01/s.png', is_ad: 0, seo_keywords: '测试,黑料', created_at: '2026-12-26 10:00:00', seo_description: '简介' },
+            { id: 132384, title: '测试黑料标题', thumb: 'https://pic.biacea.cn/upload_01/test.jpg', is_ad: 0, seo_keywords: '快手,吃瓜', created_at: '2026-12-26 12:00:00', seo_description: '简介' },
+            { id: 0, title: '广告位', is_ad: 1 }
+          ],
+          cur_page: 1, total_page: 1, limit: 10, count: 2
+        }
+      }));
+    }
+    return send(404, 'application/json', JSON.stringify({ error: 'not found' }));
+  });
+});
+await new Promise((resolve) => hlwMock.listen(MOCK_HLW_PORT, '127.0.0.1', resolve));
+
 const server = spawn(process.execPath, ['server/index.js'], {
   cwd: ROOT,
   env: {
@@ -285,7 +345,9 @@ const server = spawn(process.execPath, ['server/index.js'], {
     NEST_GITHUB_API_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}/api`,
     NEST_GITHUB_TIMEOUT_MS: '5000',
     NEST_MEDIA_SOURCE: 'mdtv',
-    NEST_MEDIA_SPLASH_HOST: `http://127.0.0.1:${MOCK_MEDIA_PORT}/`
+    NEST_MEDIA_SPLASH_HOST: `http://127.0.0.1:${MOCK_MEDIA_PORT}/`,
+    NEST_MEDIA_HLW_HOST: `http://127.0.0.1:${MOCK_HLW_PORT}`,
+    NEST_MEDIA_HLW_TIMEOUT_MS: '5000'
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -603,6 +665,38 @@ try {
   ok(mediaResolve.status === 200 && mediaResolve.data.video?.video_url === 'https://example.com/a.m3u8', '片库解析播放地址正常');
   ok(mediaHits.listcache >= 2 && mediaHits.list1 === 0, '片库默认走 mdtv 的 video/listcache 接口');
 
+  // 片库内置黑料网（网页源）
+  const hlwCh = await req('GET', '/media/channels?source=hlw', { token });
+  ok(hlwCh.status === 200 && hlwCh.data.source?.key === 'hlw' && hlwCh.data.source?.name === '黑料网'
+    && hlwCh.data.source?.version === '1.7.4' && hlwCh.data.source?.versionCode === 174
+    && hlwCh.data.channels?.length === 26 && hlwCh.data.channels.some((c) => c.id === 'fczq'),
+    '片库内置黑料网 1.7.4 源信息与 26 个频道');
+  const hlwList = await req('GET', '/media/list?source=hlw&channel=fczq&page=1&size=24', { token });
+  ok(hlwList.status === 200 && hlwList.data.last_page === 512 && hlwList.data.total === 0 && hlwList.data.current_page === 1
+    && hlwList.data.data?.length === 2 && hlwList.data.data[0].id === 132384 && hlwList.data.data[0].title === '测试黑料 132384'
+    && hlwList.data.data[0].thumb === 'https://pic.biacea.cn/upload_01/test.png',
+    '黑料网频道列表抓取与解析正常');
+  const hlwList2 = await req('GET', '/media/list?source=hlw&channel=fczq&page=2&size=24', { token });
+  ok(hlwList2.status === 200 && hlwList2.data.current_page === 2 && hlwList2.data.data?.[0]?.id === 132261, '黑料网频道分页正常');
+  const hlwSearch = await req('GET', `/media/search?source=hlw&q=${encodeURIComponent('测试黑料')}`, { token });
+  ok(hlwSearch.status === 200 && hlwSearch.data.total === 2 && hlwSearch.data.data?.length === 2
+    && hlwSearch.data.data[0].tags?.includes('测试') && !hlwSearch.data.data.some((v) => v.id === 0),
+    '黑料网明文搜索接口与广告过滤正常');
+  const hlwResolve = await req('GET', '/media/resolve?source=hlw&id=132384', { token });
+  ok(hlwResolve.status === 200 && hlwResolve.data.video?.video_url === 'https://op.orwebn.cn/demo.m3u8?auth_key=mock'
+    && hlwResolve.data.video?.title === '测试黑料标题' && hlwResolve.data.video?.duration === 88
+    && hlwResolve.data.video?.tags?.includes('快手') && hlwResolve.data.video?.updated_at === '2026-12-26',
+    '黑料网详情页 DPlayer 配置解析播放地址正常');
+  const hlwNoVideo = await req('GET', '/media/resolve?source=hlw&id=132999', { token });
+  ok(hlwNoVideo.status === 502 && /没有可播放/.test(hlwNoVideo.data?.error || ''), '黑料网无视频条目返回明确错误');
+  const hlwPng = Buffer.from(TINY_PNG, 'base64');
+  const hlwCipher = crypto.createCipheriv('aes-128-cbc', Buffer.from('f5d965df75336270', 'utf8'), Buffer.from('97b60394abc2fbe1', 'utf8'));
+  const hlwEnc = Buffer.concat([hlwCipher.update(hlwPng), hlwCipher.final()]);
+  const hlwDec = decodeImageBytes(hlwEnc, 'image/png', 'pic.biacea.cn');
+  ok(hlwDec.type === 'image/png' && hlwDec.bytes.equals(hlwPng), '黑料网加密封面图片可正确解密');
+  const dataUriDec = decodeImageBytes(Buffer.from('data:image/png;base64,' + TINY_PNG, 'utf8'), 'image/png', 'n123dx.xyz');
+  ok(dataUriDec.type === 'image/png' && dataUriDec.bytes.equals(hlwPng), '暮色 data-URI 封面解析保持正常');
+
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
   ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');
@@ -621,6 +715,7 @@ try {
   try { webPushMock.close(); } catch {}
   try { githubMock.close(); } catch {}
   try { mediaMock.close(); } catch {}
+  try { hlwMock.close(); } catch {}
   try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch {}
   setTimeout(() => process.exit(process.exitCode || 0), 300);
 }

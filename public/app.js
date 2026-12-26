@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.5.5';
-const APP_VERSION_CODE = 34;
+const APP_VERSION = '3.5.6';
+const APP_VERSION_CODE = 35;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -115,10 +115,12 @@ const state = {
   fridayReserveSaving: false,
   fridayPhotoUploading: false,
   fridayPhotoLightbox: null,
+  mediaSourceKey: 'hlw',
   mediaChannels: [],
   mediaChannelsLoaded: false,
   mediaChannelsLoading: false,
   mediaChannelsError: '',
+  mediaChannelsSeq: 0,
   mediaSource: null,
   mediaChannelId: null,
   mediaItems: [],
@@ -4830,9 +4832,68 @@ function mediaSkeletonHtml(n = 10) {
     .join('')}</div>`;
 }
 
+function sameMediaChannel(a, b) {
+  return String(a ?? '') === String(b ?? '');
+}
+
+function mediaSourceMeta(key) {
+  return key === 'mdtv'
+    ? { key: 'mdtv', name: '暮色', sub: '1.0.6' }
+    : { key: 'hlw', name: '黑料网', sub: '网页直连' };
+}
+
+function renderMediaSourceTabs() {
+  const box = $('#media-source-tabs');
+  if (!box) return;
+  const keys = ['hlw', 'mdtv'];
+  box.innerHTML = keys
+    .map((key) => {
+      const m = mediaSourceMeta(key);
+      const active = state.mediaSourceKey === key;
+      return `<button class="msource-tab ${active ? 'active' : ''}" type="button" data-source-key="${m.key}" aria-pressed="${active ? 'true' : 'false'}">
+        <span>${esc(m.name)}</span><small>${esc(m.sub)}</small>
+      </button>`;
+    })
+    .join('');
+}
+
+function switchMediaSource(next) {
+  const key = next === 'mdtv' ? 'mdtv' : 'hlw';
+  if (key === state.mediaSourceKey && state.mediaChannelsLoaded) return;
+  state.mediaSourceKey = key;
+  try { localStorage.setItem('nest_media_source', key); } catch {}
+  state.mediaChannelsSeq += 1;
+  state.mediaSeq += 1;
+  state.mediaChannels = [];
+  state.mediaChannelsLoaded = false;
+  state.mediaChannelsLoading = false;
+  state.mediaChannelsError = '';
+  state.mediaSource = null;
+  state.mediaChannelId = null;
+  state.mediaItems = [];
+  state.mediaPage = 1;
+  state.mediaLastPage = 1;
+  state.mediaTotal = 0;
+  state.mediaMode = 'list';
+  state.mediaSearchQ = '';
+  state.mediaLoading = false;
+  state.mediaError = '';
+  const inp = $('#media-search-input');
+  if (inp) inp.value = '';
+  renderMediaSourceTabs();
+  renderMediaStats();
+  renderMediaChannels();
+  renderMediaContent();
+  loadMediaChannels();
+}
+
 function renderMediaView() {
   const view = $('#view-media');
   if (!view.dataset.ready) {
+    try {
+      const saved = localStorage.getItem('nest_media_source');
+      if (saved === 'hlw' || saved === 'mdtv') state.mediaSourceKey = saved;
+    } catch {}
     view.innerHTML = `
       <div class="media-page">
         <header class="media-hero">
@@ -4853,6 +4914,7 @@ function renderMediaView() {
             <div class="mh-ring r2"></div>
           </div>
         </header>
+        <div class="msource-tabs" id="media-source-tabs" role="tablist" aria-label="片源切换"></div>
         <div class="mch-head">
           <span class="mch-title">频道</span>
           <button class="mch-all" id="media-all-ch" type="button">全部频道 ›</button>
@@ -4865,6 +4927,7 @@ function renderMediaView() {
     view.dataset.ready = '1';
     bindMediaEvents();
   }
+  renderMediaSourceTabs();
   renderMediaStats();
   renderMediaChannels();
   if (!state.mediaChannelsLoaded && !state.mediaChannelsLoading) loadMediaChannels();
@@ -4879,30 +4942,35 @@ function renderMediaStats() {
     const sum = state.mediaChannels.reduce((a, c) => a + (Number(c.total) || 0), 0);
     const line = state.mediaSource?.line ? ` · ${state.mediaSource.line}` : '';
     const src = state.mediaSource?.version ? ` · 源：${state.mediaSource.name} ${state.mediaSource.version}${line}` : '';
-    el.innerHTML = `<b>${state.mediaChannels.length}</b> 个频道 · <b>${sum.toLocaleString('zh-CN')}</b> 部片源 · 点开即播，播放线路自动保鲜${esc(src)}`;
+    const countText = sum > 0 ? ` · <b>${sum.toLocaleString('zh-CN')}</b> 部片源` : ' · 网页源实时抓取';
+    el.innerHTML = `<b>${state.mediaChannels.length}</b> 个频道${countText} · 点开即播，播放线路自动保鲜${esc(src)}`;
   } else if (state.mediaChannelsError) {
-    el.textContent = '片库没连上，点下面重试一下';
+    el.textContent = state.mediaSourceKey === 'hlw' ? '黑料网没连上，点频道栏重试一下' : '片库没连上，点下面重试一下';
   } else {
     el.textContent = '正在连接片库…';
   }
 }
 
 async function loadMediaChannels() {
+  const seq = ++state.mediaChannelsSeq;
+  const sourceKey = state.mediaSourceKey;
   state.mediaChannelsLoading = true;
   state.mediaChannelsError = '';
   renderMediaStats();
   renderMediaChannels();
   try {
-    const d = await api('/media/channels');
+    const d = await api(`/media/channels?source=${encodeURIComponent(sourceKey)}`);
+    if (seq !== state.mediaChannelsSeq || sourceKey !== state.mediaSourceKey) return;
     state.mediaChannels = d.channels || [];
     state.mediaSource = d.source || null;
     state.mediaChannelsLoaded = true;
     state.mediaChannelsLoading = false;
-    if (!state.mediaChannelId && state.mediaChannels.length) state.mediaChannelId = state.mediaChannels[0].id;
+    if (!state.mediaChannelId && state.mediaChannels.length) state.mediaChannelId = String(state.mediaChannels[0].id);
     renderMediaStats();
     renderMediaChannels();
     if (state.mediaChannelId && !state.mediaItems.length) loadMediaList(true);
   } catch (e) {
+    if (seq !== state.mediaChannelsSeq || sourceKey !== state.mediaSourceKey) return;
     state.mediaChannelsLoading = false;
     state.mediaChannelsError = e.message || '加载失败';
     renderMediaStats();
@@ -4925,24 +4993,27 @@ function renderMediaChannels() {
   rail.innerHTML = state.mediaChannels
     .map((c) => {
       const img = mediaImgUrl(c.image);
-      const active = c.id === state.mediaChannelId && state.mediaMode === 'list';
-      return `<button class="mch ${active ? 'active' : ''}" type="button" data-channel="${c.id}">
+      const active = sameMediaChannel(c.id, state.mediaChannelId) && state.mediaMode === 'list';
+      const num = Number(c.total) > 0 ? fmtCount(c.total) : '实时';
+      return `<button class="mch ${active ? 'active' : ''}" type="button" data-channel="${esc(String(c.id))}">
         <span class="mch-ico">${img ? `<img loading="lazy" src="${esc(img)}" alt="">` : `<i>${esc(String(c.name || '?').slice(0, 1))}</i>`}</span>
         <span class="mch-name">${esc(c.name)}</span>
-        <span class="mch-num">${fmtCount(c.total)}</span>
+        <span class="mch-num">${num}</span>
       </button>`;
     })
     .join('');
 }
 
 function mediaCurrentChannel() {
-  return state.mediaChannels.find((c) => c.id === state.mediaChannelId) || null;
+  return state.mediaChannels.find((c) => sameMediaChannel(c.id, state.mediaChannelId)) || null;
 }
 
 function selectMediaChannel(id) {
-  if (state.mediaMode === 'list' && state.mediaChannelId === id && state.mediaItems.length) return;
+  const key = String(id ?? '');
+  if (!key) return;
+  if (state.mediaMode === 'list' && sameMediaChannel(state.mediaChannelId, key) && state.mediaItems.length) return;
   state.mediaMode = 'list';
-  state.mediaChannelId = Number(id);
+  state.mediaChannelId = key;
   state.mediaSearchQ = '';
   const inp = $('#media-search-input');
   if (inp) inp.value = '';
@@ -4963,6 +5034,7 @@ async function loadMediaList(reset = false) {
   if (state.mediaMode === 'list' && !state.mediaChannelId) return;
   if (state.mediaMode === 'search' && !state.mediaSearchQ) return;
   if (!reset && (state.mediaLoading || state.mediaPage >= state.mediaLastPage)) return;
+  const sourceKey = state.mediaSourceKey;
   const seq = ++state.mediaSeq;
   if (reset) {
     state.mediaItems = [];
@@ -4981,11 +5053,11 @@ async function loadMediaList(reset = false) {
   try {
     const url =
       mode === 'search'
-        ? `/media/search?q=${encodeURIComponent(q)}&page=${pageNo}&size=24`
-        : `/media/list?channel=${ch}&page=${pageNo}&size=24`;
+        ? `/media/search?source=${encodeURIComponent(sourceKey)}&q=${encodeURIComponent(q)}&page=${pageNo}&size=24`
+        : `/media/list?source=${encodeURIComponent(sourceKey)}&channel=${encodeURIComponent(String(ch))}&page=${pageNo}&size=24`;
     const d = await api(url);
-    if (seq !== state.mediaSeq) return;
-    const rows = (d.data || []).map((v) => ({ ...v, _page: pageNo, _mode: mode, _q: q, _ch: ch }));
+    if (seq !== state.mediaSeq || sourceKey !== state.mediaSourceKey) return;
+    const rows = (d.data || []).map((v) => ({ ...v, _page: pageNo, _mode: mode, _q: q, _ch: ch, _source: sourceKey }));
     state.mediaItems = reset ? rows : state.mediaItems.concat(rows);
     state.mediaPage = Number(d.current_page) || pageNo;
     state.mediaLastPage = Number(d.last_page) || 1;
@@ -4993,7 +5065,7 @@ async function loadMediaList(reset = false) {
     state.mediaLoading = false;
     renderMediaContent();
   } catch (e) {
-    if (seq !== state.mediaSeq) return;
+    if (seq !== state.mediaSeq || sourceKey !== state.mediaSourceKey) return;
     state.mediaLoading = false;
     state.mediaError = e.message || '加载失败';
     renderMediaContent();
@@ -5040,7 +5112,7 @@ function renderMediaContent() {
   const more =
     state.mediaPage < state.mediaLastPage
       ? `<div class="media-more"><button class="btn ghost" id="media-more" type="button">加载更多（第 ${state.mediaPage + 1}/${state.mediaLastPage} 页）</button></div>`
-      : `<div class="media-end">— 到底了，共 ${state.mediaTotal.toLocaleString('zh-CN')} 部 —</div>`;
+      : `<div class="media-end">— 到底了，${state.mediaTotal > 0 ? `共 ${state.mediaTotal.toLocaleString('zh-CN')} 部` : `共 ${state.mediaLastPage.toLocaleString('zh-CN')} 页`} —</div>`;
   box.innerHTML = `
     ${searchHead}
     <section class="mfeat" data-play="${first.id}">
@@ -5095,6 +5167,10 @@ function bindMediaEvents() {
     true
   );
   $('#media-back-home')?.addEventListener('click', () => switchTab(state.mediaReturnTab || 'me'));
+  $('#media-source-tabs')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-source-key]');
+    if (btn) switchMediaSource(btn.dataset.sourceKey);
+  });
   $('#media-search-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const q = ($('#media-search-input')?.value || '').trim();
@@ -5139,7 +5215,7 @@ function bindMediaEvents() {
     const playEl = e.target.closest('[data-play]');
     if (playEl) {
       const id = Number(playEl.dataset.play);
-      const item = state.mediaItems.find((v) => v.id === id);
+      const item = state.mediaItems.find((v) => Number(v.id) === id);
       if (item) playMediaItem(item, playEl.closest('.mcard'));
     }
   });
@@ -5148,14 +5224,16 @@ function bindMediaEvents() {
 function openChannelPicker() {
   const root = $('#media-player-root');
   if (!root) return;
+  const sum = state.mediaChannels.reduce((a, c) => a + (Number(c.total) || 0), 0);
+  const subText = sum > 0 ? `${state.mediaChannels.length} 个频道 · 共 ${sum.toLocaleString('zh-CN')} 部` : `${state.mediaChannels.length} 个频道 · 网页源实时抓取`;
   root.innerHTML = `
     <div class="mchp-overlay" id="mchp-overlay">
       <div class="mchp-panel">
         <header class="mchp-head">
-          <div><strong>全部频道</strong><span>${state.mediaChannels.length} 个频道 · 共 ${state.mediaChannels.reduce((a, c) => a + (Number(c.total) || 0), 0).toLocaleString('zh-CN')} 部</span></div>
+          <div><strong>全部频道</strong><span>${subText}</span></div>
           <button class="mp-icon-btn" id="mchp-close" type="button" aria-label="关闭">✕</button>
         </header>
-        <input class="input mchp-filter" id="mchp-filter" placeholder="找频道：糖心 / 麻豆 / JAV / 传媒…" autocomplete="off">
+        <input class="input mchp-filter" id="mchp-filter" placeholder="找频道：最新 / 反差 / 网红 / 影视…" autocomplete="off">
         <div class="mchp-list" id="mchp-list"></div>
       </div>
     </div>`;
@@ -5166,9 +5244,10 @@ function openChannelPicker() {
       ? list
           .map((c) => {
             const img = mediaImgUrl(c.image);
-            return `<button class="mchp-item ${c.id === state.mediaChannelId && state.mediaMode === 'list' ? 'active' : ''}" type="button" data-ch="${c.id}">
+            const sub = Number(c.total) > 0 ? `${fmtCount(c.total)} 部` : '实时抓取';
+            return `<button class="mchp-item ${sameMediaChannel(c.id, state.mediaChannelId) && state.mediaMode === 'list' ? 'active' : ''}" type="button" data-ch="${esc(String(c.id))}">
               <span class="mchp-ico">${img ? `<img loading="lazy" src="${esc(img)}" alt="">` : `<i>${esc(String(c.name || '?').slice(0, 1))}</i>`}</span>
-              <span class="mchp-info"><strong>${esc(c.name)}</strong><small>${fmtCount(c.total)} 部</small></span>
+              <span class="mchp-info"><strong>${esc(c.name)}</strong><small>${sub}</small></span>
             </button>`;
           })
           .join('')
@@ -5194,7 +5273,8 @@ async function playMediaItem(item, cardEl) {
   state.mediaResolvingId = item.id;
   if (cardEl) cardEl.classList.add('resolving');
   try {
-    const params = new URLSearchParams({ id: String(item.id), page: String(item._page || 1), size: '24' });
+    const sourceKey = item._source || state.mediaSourceKey;
+    const params = new URLSearchParams({ source: sourceKey, id: String(item.id), page: String(item._page || 1), size: '24' });
     if (item._mode === 'search') params.set('keyword', item._q || state.mediaSearchQ);
     else params.set('channel', String(item._ch || state.mediaChannelId));
     const d = await api(`/media/resolve?${params.toString()}`);
@@ -6054,7 +6134,7 @@ async function refreshMediaPlayback() {
   state.mediaResolvingId = cur.id;
   setMpBuffer(true);
   try {
-    const params = new URLSearchParams({ id: String(cur.id), page: String(cur._page || 1), size: '24' });
+    const params = new URLSearchParams({ source: cur._source || state.mediaSourceKey, id: String(cur.id), page: String(cur._page || 1), size: '24' });
     if (cur._mode === 'search') params.set('keyword', cur._q || state.mediaSearchQ);
     else params.set('channel', String(cur._ch || state.mediaChannelId));
     const d = await api(`/media/resolve?${params.toString()}`);

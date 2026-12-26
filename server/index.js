@@ -1266,12 +1266,17 @@ app.post(
 );
 
 // ---------- 片库（内置影视源） ----------
+function mediaSourceOf(req) {
+  return String(req.query.source || '').trim().toLowerCase() === 'hlw' ? 'hlw' : 'mdtv';
+}
+
 app.get(
   '/api/media/channels',
   auth,
   wrap(async (req, res) => {
     try {
-      res.json({ channels: await media.channels(), source: media.MEDIA_SOURCE });
+      const source = mediaSourceOf(req);
+      res.json({ channels: await media.channels(source), source: { ...media.sourceInfo(source), key: source } });
     } catch (e) {
       res.status(502).json({ error: e.message });
     }
@@ -1299,10 +1304,13 @@ app.get(
   auth,
   wrap(async (req, res) => {
     try {
-      const channel = Number(req.query.channel);
-      if (!Number.isFinite(channel)) return res.status(400).json({ error: '缺少频道' });
+      const source = mediaSourceOf(req);
+      const rawChannel = String(req.query.channel || '').trim();
+      if (!rawChannel) return res.status(400).json({ error: '缺少频道' });
+      if (source !== 'hlw' && !Number.isFinite(Number(rawChannel))) return res.status(400).json({ error: '缺少频道' });
       const data = await media.listVideos({
-        channel,
+        source,
+        channel: source === 'hlw' ? rawChannel : Number(rawChannel),
         page: Number(req.query.page) || 1,
         size: Number(req.query.size) || 24
       });
@@ -1318,9 +1326,11 @@ app.get(
   auth,
   wrap(async (req, res) => {
     try {
+      const source = mediaSourceOf(req);
       const keyword = String(req.query.q || '').trim();
       if (!keyword) return res.status(400).json({ error: '缺少搜索关键词' });
       const data = await media.searchVideos({
+        source,
         keyword,
         page: Number(req.query.page) || 1,
         size: Number(req.query.size) || 24
@@ -1337,7 +1347,9 @@ app.get(
   auth,
   wrap(async (req, res) => {
     try {
+      const source = mediaSourceOf(req);
       const video = await media.resolveVideo({
+        source,
         id: req.query.id,
         channel: req.query.channel,
         keyword: req.query.keyword || '',

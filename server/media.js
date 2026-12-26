@@ -4,6 +4,7 @@
 // 主机地址跟暮色一样从 box/api/splash 动态读取（6 小时缓存），读取失败回退内置地址。
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import * as hlw from './hlw.js';
 
 const DEFAULT_HOSTS = {
   mdtv: 'https://spi.d5c4a712.com/',
@@ -18,6 +19,10 @@ export const MEDIA_SOURCE = {
   packageName: 'com.look.mbox20261204',
   line: activeLine()
 };
+
+export function sourceInfo(source) {
+  return source === 'hlw' ? hlw.HLW_SOURCE : MEDIA_SOURCE;
+}
 
 const HOST_CACHE_MS = 6 * 3600_000;
 const SPLASH_TIMEOUT_MS = 3500;
@@ -252,7 +257,8 @@ function cacheSet(key, val, ttl) {
   return val;
 }
 
-export async function channels() {
+export async function channels(source = 'mdtv') {
+  if (source === 'hlw') return hlw.channels();
   const hit = cacheGet('channels');
   if (hit) return hit;
   const data = await call('video/channel');
@@ -268,7 +274,8 @@ export async function channels() {
   return cacheSet('channels', list, 10 * 60_000);
 }
 
-export async function listVideos({ channel, page = 1, size = 24 } = {}) {
+export async function listVideos({ source = 'mdtv', channel, page = 1, size = 24 } = {}) {
+  if (source === 'hlw') return hlw.listVideos({ channel, page });
   const ch = Number(channel);
   if (!Number.isFinite(ch)) throw new Error('缺少频道');
   const p = Math.max(1, Math.min(9999, Number(page) || 1));
@@ -280,7 +287,8 @@ export async function listVideos({ channel, page = 1, size = 24 } = {}) {
   return cacheSet(key, slimPage(data), 20_000);
 }
 
-export async function searchVideos({ keyword, page = 1, size = 24 } = {}) {
+export async function searchVideos({ source = 'mdtv', keyword, page = 1, size = 24 } = {}) {
+  if (source === 'hlw') return hlw.searchVideos({ keyword, page });
   const kw = String(keyword || '').trim().slice(0, 60);
   if (!kw) throw new Error('缺少搜索关键词');
   const p = Math.max(1, Math.min(9999, Number(page) || 1));
@@ -293,7 +301,8 @@ export async function searchVideos({ keyword, page = 1, size = 24 } = {}) {
 }
 
 // 播放地址带短时效签名：点播前重新拉取所在页，拿到最新 m3u8
-export async function resolveVideo({ id, channel, keyword, page = 1, size = 24 } = {}) {
+export async function resolveVideo({ source = 'mdtv', id, channel, keyword, page = 1, size = 24 } = {}) {
+  if (source === 'hlw') return hlw.resolveVideo({ id });
   const vid = Number(id);
   if (!Number.isFinite(vid)) throw new Error('缺少视频 ID');
   const p = Math.max(1, Math.min(9999, Number(page) || 1));
@@ -319,16 +328,78 @@ export async function resolveVideo({ id, channel, keyword, page = 1, size = 24 }
 
 
 // ---- 片库图片代理 ----
-// 片库 CDN 对封面/预览返回的是 "data:image/jpg;base64,..." 文本而不是二进制图片，
-// WebView 直接 <img src> 会全部加载失败。服务端统一抓取、解码后按真实图片字节回给前端。
+// 1）暮色 CDN 对封面/预览返回的是 "data:image/jpg;base64,..." 文本而不是二进制图片。
+// 2）黑料网封面 pic.biacea.cn 返回的是 AES-128-CBC 密文（密钥与 1.7.4 原 App 一致），解密后才是真实 JPEG/PNG。
+// 服务端统一抓取、解码/解密后按真实图片字节回给前端；只允许白名单图片域名，避免 SSRF。
 const IMAGE_HOST_SUFFIX = 'n123dx.xyz';
+const HLW_IMAGE_HOST_SUFFIX = 'biacea.cn';
 const IMAGE_CACHE = new Map();
 const IMAGE_TIMEOUT_MS = 12000;
 const IMAGE_MAX_BYTES = 12 * 1024 * 1024;
+const HLW_IMAGE_KEY = Buffer.from('f5d965df75336270', 'utf8');
+const HLW_IMAGE_IV = Buffer.from('97b60394abc2fbe1', 'utf8');
 
 function isAllowedImageHost(hostname) {
   const h = String(hostname || '').toLowerCase();
-  return h === IMAGE_HOST_SUFFIX || h.endsWith('.' + IMAGE_HOST_SUFFIX);
+  return (
+    h === IMAGE_HOST_SUFFIX ||
+    h.endsWith('.' + IMAGE_HOST_SUFFIX) ||
+    h === HLW_IMAGE_HOST_SUFFIX ||
+    h.endsWith('.' + HLW_IMAGE_HOST_SUFFIX)
+  );
+}
+
+function imageMagicType(bytes) {
+  if (!bytes || bytes.length < 4) return '';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg';
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
+  const head = bytes.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml';
+  return '';
+}
+
+// 解密黑料网封面密文；密钥/IV 来自原 App 1.7.4 的 media_key / media_iv。
+function decryptHlwImage(bytes) {
+  if (!bytes || bytes.length < 16 || bytes.length % 16 !== 0) return null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', HLW_IMAGE_KEY, HLW_IMAGE_IV);
+    const out = Buffer.concat([decipher.update(bytes), decipher.final()]);
+    return imageMagicType(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+// 把 CDN 原始响应转成真实图片字节；导出给单测直接验证。
+export function decodeImageBytes(rawBuf, contentType = '', hostname = '') {
+  let bytes = Buffer.from(rawBuf || []);
+  if (!bytes.length || bytes.length > IMAGE_MAX_BYTES) throw new Error('片库图片数据异常');
+  const headerType = String(contentType || '').split(';')[0].trim().toLowerCase();
+  const headText = bytes.subarray(0, 128).toString('utf8');
+  const dataMatch = /^data:image\/([a-z0-9.+-]+);base64,/i.exec(headText.trimStart());
+  if (dataMatch) {
+    const text = bytes.toString('utf8').trim();
+    const comma = text.indexOf(',');
+    if (comma < 0) throw new Error('片库图片数据异常');
+    bytes = Buffer.from(text.slice(comma + 1).replace(/\s+/g, ''), 'base64');
+    if (!bytes.length || bytes.length > IMAGE_MAX_BYTES) throw new Error('片库图片数据异常');
+  }
+  let type = imageMagicType(bytes);
+  if (!type) {
+    const host = String(hostname || '').toLowerCase();
+    if (host === HLW_IMAGE_HOST_SUFFIX || host.endsWith('.' + HLW_IMAGE_HOST_SUFFIX)) {
+      const dec = decryptHlwImage(bytes);
+      if (dec) {
+        bytes = dec;
+        type = imageMagicType(dec);
+      }
+    }
+  }
+  if (!type) throw new Error('片库图片格式不支持');
+  if (!type.startsWith('image/')) type = headerType.startsWith('image/') ? headerType : type;
+  return { type, bytes };
 }
 
 export async function fetchMediaImage(rawUrl) {
@@ -338,9 +409,10 @@ export async function fetchMediaImage(rawUrl) {
   } catch {
     throw new Error('图片地址不对');
   }
-  if (target.protocol !== 'https:' || !isAllowedImageHost(target.hostname)) {
+  if ((target.protocol !== 'https:' && target.protocol !== 'http:') || !isAllowedImageHost(target.hostname)) {
     throw new Error('不支持这个图片源');
   }
+  if (target.protocol === 'http:') throw new Error('不支持这个图片源');
   const hit = IMAGE_CACHE.get(target.href);
   if (hit && Date.now() < hit.exp) return hit.val;
 
@@ -357,29 +429,7 @@ export async function fetchMediaImage(rawUrl) {
     });
     if (!res.ok) throw new Error(`片库图片 HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length || buf.length > IMAGE_MAX_BYTES) throw new Error('片库图片数据异常');
-    let type = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    let bytes = buf;
-    const head = buf.subarray(0, 64).toString('utf8');
-    const dataMatch = /^data:image\/([a-z0-9.+-]+);base64,/i.exec(head);
-    if (dataMatch) {
-      const text = buf.toString('utf8').trim();
-      const comma = text.indexOf(',');
-      if (comma < 0) throw new Error('片库图片数据异常');
-      bytes = Buffer.from(text.slice(comma + 1).replace(/\s+/g, ''), 'base64');
-      const sub = dataMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataMatch[1].toLowerCase();
-      type = `image/${sub}`;
-    }
-    if (!bytes.length) throw new Error('片库图片解码失败');
-    if (!type.startsWith('image/')) {
-      if (bytes[0] === 0xff && bytes[1] === 0xd8) type = 'image/jpeg';
-      else if (bytes.subarray(0, 4).toString() === 'RIFF') type = 'image/webp';
-      else if (bytes[0] === 0x89 && bytes[1] === 0x50) type = 'image/png';
-      else if (bytes.subarray(0, 4).toString() === 'GIF8') type = 'image/gif';
-      else throw new Error('片库图片格式不支持');
-    }
-    if (bytes.length > IMAGE_MAX_BYTES) throw new Error('片库图片太大');
-    const val = { type, bytes };
+    const val = decodeImageBytes(buf, res.headers.get('content-type') || '', target.hostname);
     if (IMAGE_CACHE.size > 180) IMAGE_CACHE.clear();
     IMAGE_CACHE.set(target.href, { val, exp: Date.now() + 30 * 60_000 });
     return val;
