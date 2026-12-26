@@ -1,5 +1,13 @@
 # 更新日志
 
+## v3.5.3
+
+- 群聊里分享的小黑盒链接改为站内直达：全局点击拦截所有 `http/https` 链接，`xiaoheihe.cn/app/bbs/link/<id>` 直接打开鼠窝内置小黑盒详情弹窗，不再跳系统浏览器；详情限流时弹窗里提供「内置网页」入口
+- Android 壳新增内置 WebView 浏览层（`NestUpdate.openInApp`）：所有外部链接（首页原文、进展原文、GitHub、B 站等）都在同一 App 内打开，顶部带返回 / 标题 / 关闭，支持页内返回与视频全屏，外部协议也不再拉起系统应用
+- Web 版回退为站内 iframe 弹窗（`.modal.web-modal`），不离开鼠窝页面
+- 冒烟测试 91 项全过；Playwright 验证小黑盒链接直达、通用外链弹窗与原生桥接调用
+- 版本号 v3.5.3 / versionCode 32
+
 ## v3.5.2
 
 - 修复不挂 VPN 打不开片库：默认线路从 yhub（`alipa.mamnvbyiu5od.com`，当前 403）切到暮色 1.0.6 同协议的 mdtv（`spi.d5c4a712.com`，实测直连 200，封面和 m3u8 播放地址也 200）

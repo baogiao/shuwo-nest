@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.5.2';
-const APP_VERSION_CODE = 31;
+const APP_VERSION = '3.5.3';
+const APP_VERSION_CODE = 32;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -233,7 +233,7 @@ function fmtDur(sec) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 function linkify(escaped) {
-  return escaped.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+  return escaped.replace(/(https?:\/\/[^\s<]+)/g, '<a class="inapp-link" href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
 }
 function fieldOf(id) {
   return state.fieldMap[id] || { id, name: id, icon: '•', color: '#83988c' };
@@ -1020,6 +1020,7 @@ function gameDetailHtml(item, detail, loading, err) {
       ${cmHtml}
       <div class="gd-foot">
         <button class="btn ghost sm" id="gd-share" type="button">分享到群</button>
+        ${safeUrl(d.url) ? '<button class="btn ghost sm" id="gd-webbrowser" type="button">内置网页</button>' : ''}
         <button class="btn ghost sm" id="gd-refresh" type="button">↻ 重新拉取</button>
       </div>
     </div>`;
@@ -1040,6 +1041,7 @@ function showGameDetail(item, detail, loading, err) {
   $$('.gd-author img, .gd-cm-av img', root).forEach((img) => img.addEventListener('error', () => img.remove()));
   const target = merged;
   $('#gd-share', root)?.addEventListener('click', (e) => shareGameItem(target, e.currentTarget));
+  $('#gd-webbrowser', root)?.addEventListener('click', () => openInAppBrowser(merged.url));
   $('#gd-refresh', root)?.addEventListener('click', () => {
     if (!target.id) return;
     openGameDetail(target.id, true).catch(() => {});
@@ -1077,7 +1079,7 @@ async function openGameDetail(id, force = false) {
       topics: item.topics || [],
       blocks: item.summary ? [{ type: 'text', text: item.summary }] : [],
       commentList: [],
-      url: item.url || ''
+      url: item.url || `https://www.xiaoheihe.cn/app/bbs/link/${gid}`
     };
     showGameDetail(item, fallback, false, e.message || '详情暂时拉不到，先看热榜摘要');
   }
@@ -1605,6 +1607,51 @@ function closeModal() {
 }
 function modalHead(title) {
   return `<div class="modal-head"><h3>${title}</h3><button class="modal-close" aria-label="关闭">×</button></div>`;
+}
+
+function xiaoheiheLinkId(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!/(^|\.)xiaoheihe\.cn$/i.test(u.hostname)) return '';
+    const m = u.pathname.match(/\/link\/(\d+)(?:\/|$)/i) || u.pathname.match(/\/bbs\/link\/(\d+)/i);
+    if (m) return m[1];
+    for (const k of ['link_id', 'linkid', 'linkId']) {
+      const v = u.searchParams.get(k);
+      if (v && /^\d+$/.test(v)) return v;
+    }
+  } catch {}
+  return '';
+}
+
+function openInAppBrowser(rawUrl) {
+  const u = safeUrl(rawUrl);
+  if (!u) { toast('这个链接打不开', true); return; }
+  if (window.NestUpdate && typeof window.NestUpdate.openInApp === 'function') {
+    try {
+      window.NestUpdate.openInApp(u);
+      return;
+    } catch {}
+  }
+  let host = '内置浏览';
+  try { host = new URL(u).hostname || host; } catch {}
+  openModal(`<div class="modal-head">
+      <h3 class="wm-title">${esc(host)}</h3>
+      <div class="wm-actions"><span class="wm-note">软件内打开</span><button class="modal-close" aria-label="关闭">×</button></div>
+    </div>
+    <div class="wm-frame-wrap">
+      <iframe class="wm-frame" src="${esc(u)}" title="${esc(host)}" loading="eager" referrerpolicy="no-referrer" allow="autoplay; encrypted-media; fullscreen; picture-in-picture"></iframe>
+    </div>`, { cls: 'web-modal' });
+}
+
+function openInAppUrl(rawUrl) {
+  const u = safeUrl(rawUrl);
+  if (!u) return;
+  const hid = xiaoheiheLinkId(u);
+  if (hid) {
+    openGameDetail(hid).catch(() => {});
+    return;
+  }
+  openInAppBrowser(u);
 }
 
 function openSheet(title, items) {
@@ -8360,6 +8407,16 @@ function openGroupChat() {
 }
 
 function bindGlobal() {
+  document.addEventListener('click', (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const a = target ? target.closest('a[href]') : null;
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (!/^https?:\/\//i.test(href)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openInAppUrl(href);
+  }, true);
   $$('.nav-btn[data-tab]').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
   $('#btn-home-feedback')?.addEventListener('click', openFeedbackModal);
   $('#btn-plus')?.addEventListener('click', () => {
