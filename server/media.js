@@ -1,17 +1,24 @@
-// 片库数据源：对齐暮色 1.0.6（versionCode 106，com.look.mbox20261204）的 yhub 协议。
+// 片库数据源：对齐暮色 1.0.6（versionCode 106，com.look.mbox20261204）的 yhub / mdtv 同协议。
+// 默认走 mdtv 线路（实测不挂 VPN 可直连），NEST_MEDIA_SOURCE=yhub 可切回 yhub 线路。
 // 通过 AES-256-CBC + MD5 签名访问聚合片库接口，仅在服务端调用，对前端隐藏密钥。
 // 主机地址跟暮色一样从 box/api/splash 动态读取（6 小时缓存），读取失败回退内置地址。
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
+const DEFAULT_HOSTS = {
+  mdtv: 'https://spi.d5c4a712.com/',
+  yhub: 'https://alipa.mamnvbyiu5od.com/'
+};
+const activeLine = () => (process.env.NEST_MEDIA_SOURCE === 'yhub' ? 'yhub' : 'mdtv');
+
 export const MEDIA_SOURCE = {
   name: '暮色',
   version: '1.0.6',
   versionCode: 106,
-  packageName: 'com.look.mbox20261204'
+  packageName: 'com.look.mbox20261204',
+  line: activeLine()
 };
 
-const DEFAULT_HOST = 'https://alipa.mamnvbyiu5od.com/';
 const HOST_CACHE_MS = 6 * 3600_000;
 const SPLASH_TIMEOUT_MS = 3500;
 const SPLASH_HOSTS = [
@@ -60,7 +67,7 @@ function normalizeHost(raw) {
   return s.endsWith('/') ? s : `${s}/`;
 }
 
-async function fetchSplashHost(base) {
+async function fetchSplashHosts(base) {
   const root = normalizeHost(base);
   const ts = Date.now();
   const uuid = md5(`/box/api/splash${ts}${BOX_SIGN_KEY}`);
@@ -84,40 +91,44 @@ async function fetchSplashHost(base) {
   const plain = Buffer.concat([decipher.update(encrypted), decipher.final()]);
   const json = JSON.parse(zlib.gunzipSync(plain).toString('utf8'));
   if (json?.code !== 200) throw new Error(json?.msg || 'splash 返回异常');
-  const hit = (json?.data?.host || []).find((h) => h?.name === 'yhub');
-  const host = normalizeHost(hit?.host || '');
-  if (!host) throw new Error('splash 里没有 yhub 主机');
-  return host;
+  const out = { mdtv: '', yhub: '' };
+  for (const h of json?.data?.host || []) {
+    if (h?.name === 'mdtv' || h?.name === 'yhub') out[h.name] = normalizeHost(h.host || '');
+  }
+  if (!out.mdtv && !out.yhub) throw new Error('splash 里没有片库主机');
+  return out;
 }
 
-async function fetchYhubHost() {
+async function fetchHostConfig() {
   const envSplash = normalizeHost(process.env.NEST_MEDIA_SPLASH_HOST || '');
   const hosts = envSplash ? [envSplash] : [...new Set(SPLASH_HOSTS.map(normalizeHost).filter(Boolean))];
-  if (!hosts.length) return '';
+  if (!hosts.length) return null;
   try {
-    return await Promise.any(hosts.map((h) => fetchSplashHost(h)));
+    return await Promise.any(hosts.map((h) => fetchSplashHosts(h)));
   } catch {
-    return '';
+    return null;
   }
 }
 
-const hostCache = { host: '', at: 0 };
+const hostCache = { mdtv: '', yhub: '', at: 0 };
 
-async function getYhubHost(force = false) {
+async function getHost(line, force = false) {
   if (process.env.NEST_MEDIA_HOST) return normalizeHost(process.env.NEST_MEDIA_HOST);
   const now = Date.now();
-  if (!force && hostCache.host && now - hostCache.at < HOST_CACHE_MS) return hostCache.host;
-  const fresh = await fetchYhubHost();
+  if (!force && hostCache[line] && now - hostCache.at < HOST_CACHE_MS) return hostCache[line];
+  const fresh = await fetchHostConfig();
   if (fresh) {
-    if (fresh !== hostCache.host && hostCache.host) console.log(`[media] 片库源主机已更新: ${fresh}`);
-    hostCache.host = fresh;
+    for (const key of ['mdtv', 'yhub']) {
+      if (fresh[key] && fresh[key] !== hostCache[key]) {
+        if (hostCache[key]) console.log(`[media] 片库 ${key} 主机已更新: ${fresh[key]}`);
+        hostCache[key] = fresh[key];
+      }
+    }
     hostCache.at = now;
-    return fresh;
   }
-  const fallback = hostCache.host || DEFAULT_HOST;
-  hostCache.host = fallback;
+  if (!hostCache[line]) hostCache[line] = DEFAULT_HOSTS[line] || DEFAULT_HOSTS.mdtv;
   hostCache.at = now;
-  return fallback;
+  return hostCache[line];
 }
 
 async function requestOnce(host, path, data = {}, timeout = 15000) {
@@ -168,17 +179,28 @@ async function requestOnce(host, path, data = {}, timeout = 15000) {
 }
 
 async function call(path, data = {}, { timeout = 15000 } = {}) {
-  const host = await getYhubHost();
+  const line = activeLine();
+  const host = await getHost(line);
   try {
     return await requestOnce(host, path, data, timeout);
   } catch (e) {
     // 只有可能是主机漂移时才刷新主机重试一次；403 若主机没变就不重复撞
     if (e?.status === 403 || e?.status === 502 || e?.status === 503) {
-      const fresh = await getYhubHost(true);
+      const fresh = await getHost(line, true);
       if (fresh && fresh !== host) return await requestOnce(fresh, path, data, timeout);
     }
     throw e;
   }
+}
+
+async function fetchPage({ channel, keyword, page, size }) {
+  if (keyword) return call('video/list', { page, list_row: size, keyword });
+  const ch = Number(channel);
+  if (!Number.isFinite(ch)) throw new Error('缺少频道');
+  if (activeLine() === 'mdtv') {
+    return call('video/listcache', { page, list_row: size, type: 4, channel: ch });
+  }
+  return call('video/list1', { page, list_row: size, channel: ch });
 }
 
 function slimVideo(v) {
@@ -193,7 +215,7 @@ function slimVideo(v) {
     is_vip: Number(v.is_vip) || 0,
     updated_at: v.updated_at || '',
     cat_id: v.cat_id,
-    cat_name: v.cat_info?.cat_name || '',
+    cat_name: v.cat_info?.cat_name || v.cat_name || '',
     tags: Array.isArray(v.tags) ? v.tags.map((t) => t?.name).filter(Boolean).slice(0, 12) : [],
     description: String(v.description || '').slice(0, 400),
     video_url: v.video_url || '',
@@ -254,7 +276,7 @@ export async function listVideos({ channel, page = 1, size = 24 } = {}) {
   const key = `list:${ch}:${p}:${n}`;
   const hit = cacheGet(key);
   if (hit) return hit;
-  const data = await call('video/list1', { page: p, list_row: n, channel: ch });
+  const data = await fetchPage({ channel: ch, page: p, size: n });
   return cacheSet(key, slimPage(data), 20_000);
 }
 
@@ -266,7 +288,7 @@ export async function searchVideos({ keyword, page = 1, size = 24 } = {}) {
   const key = `search:${kw}:${p}:${n}`;
   const hit = cacheGet(key);
   if (hit) return hit;
-  const data = await call('video/list', { page: p, list_row: n, keyword: kw });
+  const data = await fetchPage({ keyword: kw, page: p, size: n });
   return cacheSet(key, slimPage(data), 20_000);
 }
 
@@ -276,24 +298,16 @@ export async function resolveVideo({ id, channel, keyword, page = 1, size = 24 }
   if (!Number.isFinite(vid)) throw new Error('缺少视频 ID');
   const p = Math.max(1, Math.min(9999, Number(page) || 1));
   const n = Math.max(1, Math.min(60, Number(size) || 24));
-  let pageData;
-  if (keyword) {
-    const kw = String(keyword).trim().slice(0, 60);
-    pageData = slimPage(await call('video/list', { page: p, list_row: n, keyword: kw }));
-  } else {
-    const ch = Number(channel);
-    if (!Number.isFinite(ch)) throw new Error('缺少频道');
-    pageData = slimPage(await call('video/list1', { page: p, list_row: n, channel: ch }));
-  }
+  const kw = String(keyword || '').trim().slice(0, 60);
+  const ch = Number(channel);
+  let pageData = slimPage(kw ? await fetchPage({ keyword: kw, page: p, size: n }) : await fetchPage({ channel: ch, page: p, size: n }));
   let video = pageData.data.find((v) => v.id === vid);
   if (!video) {
     // 兜底：扫前后页找这条
     for (const alt of [p - 1, p + 1]) {
       if (alt < 1 || alt > pageData.last_page) continue;
       try {
-        const more = keyword
-          ? slimPage(await call('video/list', { page: alt, list_row: n, keyword: String(keyword).trim() }))
-          : slimPage(await call('video/list1', { page: alt, list_row: n, channel: Number(channel) }));
+        const more = slimPage(kw ? await fetchPage({ keyword: kw, page: alt, size: n }) : await fetchPage({ channel: ch, page: alt, size: n }));
         video = more.data.find((v) => v.id === vid);
         if (video) break;
       } catch {}

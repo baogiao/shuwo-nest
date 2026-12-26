@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.5.1';
-const APP_VERSION_CODE = 30;
+const APP_VERSION = '3.5.2';
+const APP_VERSION_CODE = 31;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -4819,7 +4819,8 @@ function renderMediaStats() {
   if (!el) return;
   if (state.mediaChannelsLoaded) {
     const sum = state.mediaChannels.reduce((a, c) => a + (Number(c.total) || 0), 0);
-    const src = state.mediaSource?.version ? ` · 源：${state.mediaSource.name} ${state.mediaSource.version}` : '';
+    const line = state.mediaSource?.line ? ` · ${state.mediaSource.line}` : '';
+    const src = state.mediaSource?.version ? ` · 源：${state.mediaSource.name} ${state.mediaSource.version}${line}` : '';
     el.innerHTML = `<b>${state.mediaChannels.length}</b> 个频道 · <b>${sum.toLocaleString('zh-CN')}</b> 部片源 · 点开即播，播放线路自动保鲜${esc(src)}`;
   } else if (state.mediaChannelsError) {
     el.textContent = '片库没连上，点下面重试一下';

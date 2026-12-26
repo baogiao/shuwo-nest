@@ -209,6 +209,7 @@ function mediaEncryptedResponse(data) {
   const b64 = Buffer.concat([cipher.update(JSON.stringify({ code: 0, msg: 'ok', data }), 'utf8'), cipher.final()]).toString('base64');
   return JSON.stringify({ data: b64, suffix: MEDIA_SUFFIX });
 }
+const mediaHits = { listcache: 0, list1: 0 };
 const mediaMock = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (chunk) => (raw += chunk));
@@ -223,7 +224,10 @@ const mediaMock = http.createServer((req, res) => {
       const body = {
         code: 200,
         msg: '操作成功',
-        data: { host: [{ id: 51, name: 'yhub', host: `http://127.0.0.1:${MOCK_MEDIA_PORT}/` }] }
+        data: { host: [
+          { id: 49, name: 'mdtv', host: `http://127.0.0.1:${MOCK_MEDIA_PORT}/` },
+          { id: 51, name: 'yhub', host: `http://127.0.0.1:${MOCK_MEDIA_PORT}/` }
+        ] }
       };
       const iv = Buffer.from('62233532ac9029c6', 'utf8');
       const cipher = crypto.createCipheriv('aes-128-cbc', Buffer.from('8992d27bceae2962', 'utf8'), iv);
@@ -243,7 +247,15 @@ const mediaMock = http.createServer((req, res) => {
         id: 1, name: '测试电影', desc: '片库 mock 频道', image: 'https://example.com/ch.jpg', total: 2, url: '', updated_at: '2026-12-26'
       }]));
     }
+    if (u.pathname === '/video/listcache') {
+      mediaHits.listcache += 1;
+      if (Number(payload.type) !== 4 || Number(payload.channel) !== 1) return send(400, JSON.stringify({ error: 'bad listcache params' }));
+      return send(200, mediaEncryptedResponse({
+        total: 2, per_page: Number(payload.list_row) || 2, current_page: Number(payload.page) || 1, last_page: 1, data: mediaMockVideos
+      }));
+    }
     if (u.pathname === '/video/list1') {
+      mediaHits.list1 += 1;
       return send(200, mediaEncryptedResponse({
         total: 2, per_page: Number(payload.list_row) || 2, current_page: Number(payload.page) || 1, last_page: 1, data: mediaMockVideos
       }));
@@ -272,6 +284,7 @@ const server = spawn(process.execPath, ['server/index.js'], {
     NEST_GITHUB_TRENDING_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}`,
     NEST_GITHUB_API_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}/api`,
     NEST_GITHUB_TIMEOUT_MS: '5000',
+    NEST_MEDIA_SOURCE: 'mdtv',
     NEST_MEDIA_SPLASH_HOST: `http://127.0.0.1:${MOCK_MEDIA_PORT}/`
   },
   stdio: ['ignore', 'pipe', 'pipe']
@@ -573,13 +586,13 @@ try {
     && /<strong>world<\/strong>/.test(ghDetail.data.readmeHtml || '') && !/<b>/.test(ghDetail.data.readmeHtml || ''),
     'GitHub 详情返回元数据、历史轨迹与安全 README 渲染');
 
-  // 片库：对齐暮色 1.0.6 的 yhub 协议（频道 / 列表 / 搜索 / 解析）
+  // 片库：对齐暮色 1.0.6 的 mdtv / yhub 同协议（频道 / 列表 / 搜索 / 解析）
   const mediaNoAuth = await req('GET', '/media/channels');
   ok(mediaNoAuth.status === 401, '未登录不能看片库');
   const mediaCh = await req('GET', '/media/channels', { token });
-  ok(mediaCh.status === 200 && mediaCh.data.source?.version === '1.0.6' && mediaCh.data.source?.versionCode === 106
+  ok(mediaCh.status === 200 && mediaCh.data.source?.version === '1.0.6' && mediaCh.data.source?.versionCode === 106 && mediaCh.data.source?.line === 'mdtv'
     && mediaCh.data.channels?.[0]?.name === '测试电影' && mediaCh.data.channels?.[0]?.total === 2,
-    '片库返回暮色 1.0.6 源信息与频道');
+    '片库返回暮色 1.0.6 源信息与频道（mdtv 线路）');
   const mediaList = await req('GET', '/media/list?channel=1&page=1&size=2', { token });
   ok(mediaList.status === 200 && mediaList.data.total === 2 && mediaList.data.data?.length === 2
     && mediaList.data.data[0].cat_name === '电影' && mediaList.data.data[0].video_url === 'https://example.com/a.m3u8',
@@ -588,6 +601,7 @@ try {
   ok(mediaSearch.status === 200 && mediaSearch.data.total === 1 && mediaSearch.data.data?.[0]?.id === 101, '片库搜索协议正常');
   const mediaResolve = await req('GET', '/media/resolve?id=101&channel=1&page=1&size=2', { token });
   ok(mediaResolve.status === 200 && mediaResolve.data.video?.video_url === 'https://example.com/a.m3u8', '片库解析播放地址正常');
+  ok(mediaHits.listcache >= 2 && mediaHits.list1 === 0, '片库默认走 mdtv 的 video/listcache 接口');
 
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });

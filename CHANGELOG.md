@@ -1,5 +1,13 @@
 # 更新日志
 
+## v3.5.2
+
+- 修复不挂 VPN 打不开片库：默认线路从 yhub（`alipa.mamnvbyiu5od.com`，当前 403）切到暮色 1.0.6 同协议的 mdtv（`spi.d5c4a712.com`，实测直连 200，封面和 m3u8 播放地址也 200）
+- 片库模块按线路适配接口：mdtv 频道列表走 `video/listcache`（`page`、`list_row`、`type=4`、`channel=<频道ID>`），搜索走 `video/list`，解析播放地址同步适配；splash 配置同时解析 `mdtv` 与 `yhub` 主机，默认 6 小时缓存，失败回退内置地址
+- 新增 `NEST_MEDIA_SOURCE=yhub` 可切回 yhub 线路（默认 `mdtv`）；`/api/media/channels` 返回 `source.line`，片库页顶部显示「源：暮色 1.0.6 · mdtv」
+- 冒烟测试 mock 改为 mdtv 协议并新增 listcache 断言，总计 91 项
+- 版本号 v3.5.2 / versionCode 31
+
 ## v3.5.1
 
 - 检查片库上游暮色：已从 1.0.5 更新到 1.0.6（versionCode 106，包名 `com.look.mbox20261204`）；1.0.6 新增 bilibili 模块并优化 UI，yhub 片库协议、密钥、接口路径与 1.0.5 一致
