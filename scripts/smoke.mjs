@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import WebSocket from 'ws';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -179,6 +181,84 @@ const githubMock = http.createServer((req, res) => {
 });
 await new Promise((resolve) => githubMock.listen(MOCK_GITHUB_PORT, '127.0.0.1', resolve));
 
+// 片库 mock：按暮色 1.0.6 yhub 协议校验请求头 / 加解密并返回频道与视频
+const MOCK_MEDIA_PORT = PORT + 4;
+const MEDIA_KEY = Buffer.from('Vq234zBeSdGgYXzVTEfnnjjdmaTkk7A4', 'utf8');
+const MEDIA_IV_HEAD = '-p9B[~PnPs';
+const MEDIA_SUFFIX = 'JGDZMX';
+const mediaMockVideos = [
+  {
+    id: 101, title: '测试片 A', thumb: 'https://example.com/1.jpg', preview: '', duration: 120,
+    play: 100, like: 2, cat_id: 1, cat_info: { cat_name: '电影' }, tags: [{ name: '测试' }],
+    description: '测试简介', video_url: 'https://example.com/a.m3u8', mp4_url: ''
+  },
+  {
+    id: 102, title: '测试片 B', thumb: 'https://example.com/2.jpg', preview: '', duration: 240,
+    play: 50, like: 1, cat_id: 1, cat_info: { cat_name: '电影' }, tags: [], description: '',
+    video_url: 'https://example.com/b.m3u8', mp4_url: ''
+  }
+];
+function mediaDecryptBody(raw) {
+  const outer = JSON.parse(raw);
+  const decipher = crypto.createDecipheriv('aes-256-cbc', MEDIA_KEY, Buffer.from(MEDIA_IV_HEAD + MEDIA_SUFFIX, 'utf8'));
+  const plain = Buffer.concat([decipher.update(Buffer.from(outer['post-data'], 'base64')), decipher.final()]).toString('utf8');
+  return JSON.parse(plain);
+}
+function mediaEncryptedResponse(data) {
+  const cipher = crypto.createCipheriv('aes-256-cbc', MEDIA_KEY, Buffer.from(MEDIA_IV_HEAD + MEDIA_SUFFIX, 'utf8'));
+  const b64 = Buffer.concat([cipher.update(JSON.stringify({ code: 0, msg: 'ok', data }), 'utf8'), cipher.final()]).toString('base64');
+  return JSON.stringify({ data: b64, suffix: MEDIA_SUFFIX });
+}
+const mediaMock = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (chunk) => (raw += chunk));
+  req.on('end', () => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(body);
+    };
+    if (u.pathname === '/box/api/splash') {
+      if (!req.headers.time || !req.headers.uuid) return send(400, JSON.stringify({ error: 'bad splash sign' }));
+      const body = {
+        code: 200,
+        msg: '操作成功',
+        data: { host: [{ id: 51, name: 'yhub', host: `http://127.0.0.1:${MOCK_MEDIA_PORT}/` }] }
+      };
+      const iv = Buffer.from('62233532ac9029c6', 'utf8');
+      const cipher = crypto.createCipheriv('aes-128-cbc', Buffer.from('8992d27bceae2962', 'utf8'), iv);
+      const enc = Buffer.concat([cipher.update(zlib.gzipSync(Buffer.from(JSON.stringify(body), 'utf8'))), cipher.final()]).toString('base64');
+      return send(200, JSON.stringify(enc));
+    }
+    if (req.headers.suffix !== MEDIA_SUFFIX) return send(403, JSON.stringify({ error: 'bad suffix' }));
+    let payload;
+    try {
+      payload = mediaDecryptBody(raw);
+    } catch {
+      return send(400, JSON.stringify({ error: 'bad body' }));
+    }
+    if (!payload.timestamp || !payload.encode_sign) return send(400, JSON.stringify({ error: 'missing sign' }));
+    if (u.pathname === '/video/channel') {
+      return send(200, mediaEncryptedResponse([{
+        id: 1, name: '测试电影', desc: '片库 mock 频道', image: 'https://example.com/ch.jpg', total: 2, url: '', updated_at: '2026-12-26'
+      }]));
+    }
+    if (u.pathname === '/video/list1') {
+      return send(200, mediaEncryptedResponse({
+        total: 2, per_page: Number(payload.list_row) || 2, current_page: Number(payload.page) || 1, last_page: 1, data: mediaMockVideos
+      }));
+    }
+    if (u.pathname === '/video/list') {
+      const matched = payload.keyword === '测试' ? [mediaMockVideos[0]] : [];
+      return send(200, mediaEncryptedResponse({
+        total: matched.length, per_page: Number(payload.list_row) || 2, current_page: Number(payload.page) || 1, last_page: 1, data: matched
+      }));
+    }
+    return send(404, JSON.stringify({ error: 'not found' }));
+  });
+});
+await new Promise((resolve) => mediaMock.listen(MOCK_MEDIA_PORT, '127.0.0.1', resolve));
+
 const server = spawn(process.execPath, ['server/index.js'], {
   cwd: ROOT,
   env: {
@@ -191,7 +271,8 @@ const server = spawn(process.execPath, ['server/index.js'], {
     NEST_PUSHPLUS_API_URL: `http://127.0.0.1:${MOCK_WEBPUSH_PORT}/pushplus`,
     NEST_GITHUB_TRENDING_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}`,
     NEST_GITHUB_API_BASE: `http://127.0.0.1:${MOCK_GITHUB_PORT}/api`,
-    NEST_GITHUB_TIMEOUT_MS: '5000'
+    NEST_GITHUB_TIMEOUT_MS: '5000',
+    NEST_MEDIA_SPLASH_HOST: `http://127.0.0.1:${MOCK_MEDIA_PORT}/`
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -492,6 +573,22 @@ try {
     && /<strong>world<\/strong>/.test(ghDetail.data.readmeHtml || '') && !/<b>/.test(ghDetail.data.readmeHtml || ''),
     'GitHub 详情返回元数据、历史轨迹与安全 README 渲染');
 
+  // 片库：对齐暮色 1.0.6 的 yhub 协议（频道 / 列表 / 搜索 / 解析）
+  const mediaNoAuth = await req('GET', '/media/channels');
+  ok(mediaNoAuth.status === 401, '未登录不能看片库');
+  const mediaCh = await req('GET', '/media/channels', { token });
+  ok(mediaCh.status === 200 && mediaCh.data.source?.version === '1.0.6' && mediaCh.data.source?.versionCode === 106
+    && mediaCh.data.channels?.[0]?.name === '测试电影' && mediaCh.data.channels?.[0]?.total === 2,
+    '片库返回暮色 1.0.6 源信息与频道');
+  const mediaList = await req('GET', '/media/list?channel=1&page=1&size=2', { token });
+  ok(mediaList.status === 200 && mediaList.data.total === 2 && mediaList.data.data?.length === 2
+    && mediaList.data.data[0].cat_name === '电影' && mediaList.data.data[0].video_url === 'https://example.com/a.m3u8',
+    '片库频道列表协议正常');
+  const mediaSearch = await req('GET', `/media/search?q=${encodeURIComponent('测试')}&page=1&size=2`, { token });
+  ok(mediaSearch.status === 200 && mediaSearch.data.total === 1 && mediaSearch.data.data?.[0]?.id === 101, '片库搜索协议正常');
+  const mediaResolve = await req('GET', '/media/resolve?id=101&channel=1&page=1&size=2', { token });
+  ok(mediaResolve.status === 200 && mediaResolve.data.video?.video_url === 'https://example.com/a.m3u8', '片库解析播放地址正常');
+
   // 撤回权限
   const delMsg = await req('DELETE', `/messages/${sent.data.message.id}`, { token });
   ok(delMsg.status === 200 && delMsg.data.ok === true, '撤回自己的消息');
@@ -509,6 +606,7 @@ try {
   try { pushMock.close(); } catch {}
   try { webPushMock.close(); } catch {}
   try { githubMock.close(); } catch {}
+  try { mediaMock.close(); } catch {}
   try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch {}
   setTimeout(() => process.exit(process.exitCode || 0), 300);
 }

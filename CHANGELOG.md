@@ -1,5 +1,13 @@
 # 更新日志
 
+## v3.5.1
+
+- 检查片库上游暮色：已从 1.0.5 更新到 1.0.6（versionCode 106，包名 `com.look.mbox20261204`）；1.0.6 新增 bilibili 模块并优化 UI，yhub 片库协议、密钥、接口路径与 1.0.5 一致
+- 片库模块对齐 1.0.6：主机改为跟暮色一样从 `box/api/splash` 动态读取（AES-128-CBC + gzip、6 小时缓存，失败回退内置 `alipa.mamnvbyiu5od.com`）；请求头 UA 对齐 1.0.6 的 `Dart/3.12 (dart:io)`，403 时给出明确提示
+- `/api/media/channels` 返回片库源信息（暮色 1.0.6 / versionCode 106），片库页顶部显示「源：暮色 1.0.6」
+- 冒烟测试新增 5 项片库 mock 用例（动态主机、频道、列表、搜索、解析播放地址），总计 90 项
+- 版本号 v3.5.1 / versionCode 30
+
 ## v3.5.0
 
 - 实用应用新增「GitHub 开源雷达」：每天北京时间 07:00 自动采集 GitHub Trending（日榜 / 周榜 / 月榜 / Python、TypeScript、Rust、Go、JavaScript、Jupyter Notebook、C++ 语言榜）和 GitHub Search API 近 30 天新项目，落本地 SQLite 按天归档，最多保留 120 天

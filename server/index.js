@@ -1271,7 +1271,7 @@ app.get(
   auth,
   wrap(async (req, res) => {
     try {
-      res.json({ channels: await media.channels() });
+      res.json({ channels: await media.channels(), source: media.MEDIA_SOURCE });
     } catch (e) {
       res.status(502).json({ error: e.message });
     }

@@ -1,8 +1,8 @@
 /* 鼠窝 Nest — 前端单页应用（原生 JS，无构建） */
 'use strict';
 
-const APP_VERSION = '3.5.0';
-const APP_VERSION_CODE = 29;
+const APP_VERSION = '3.5.1';
+const APP_VERSION_CODE = 30;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -119,6 +119,7 @@ const state = {
   mediaChannelsLoaded: false,
   mediaChannelsLoading: false,
   mediaChannelsError: '',
+  mediaSource: null,
   mediaChannelId: null,
   mediaItems: [],
   mediaPage: 1,
@@ -4818,7 +4819,8 @@ function renderMediaStats() {
   if (!el) return;
   if (state.mediaChannelsLoaded) {
     const sum = state.mediaChannels.reduce((a, c) => a + (Number(c.total) || 0), 0);
-    el.innerHTML = `<b>${state.mediaChannels.length}</b> 个频道 · <b>${sum.toLocaleString('zh-CN')}</b> 部片源 · 点开即播，播放线路自动保鲜`;
+    const src = state.mediaSource?.version ? ` · 源：${state.mediaSource.name} ${state.mediaSource.version}` : '';
+    el.innerHTML = `<b>${state.mediaChannels.length}</b> 个频道 · <b>${sum.toLocaleString('zh-CN')}</b> 部片源 · 点开即播，播放线路自动保鲜${esc(src)}`;
   } else if (state.mediaChannelsError) {
     el.textContent = '片库没连上，点下面重试一下';
   } else {
@@ -4834,6 +4836,7 @@ async function loadMediaChannels() {
   try {
     const d = await api('/media/channels');
     state.mediaChannels = d.channels || [];
+    state.mediaSource = d.source || null;
     state.mediaChannelsLoaded = true;
     state.mediaChannelsLoading = false;
     if (!state.mediaChannelId && state.mediaChannels.length) state.mediaChannelId = state.mediaChannels[0].id;

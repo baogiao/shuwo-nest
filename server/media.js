@@ -1,12 +1,35 @@
-// 片库数据源（暮色内置源同款协议逆向实现）
+// 片库数据源：对齐暮色 1.0.6（versionCode 106，com.look.mbox20261204）的 yhub 协议。
 // 通过 AES-256-CBC + MD5 签名访问聚合片库接口，仅在服务端调用，对前端隐藏密钥。
+// 主机地址跟暮色一样从 box/api/splash 动态读取（6 小时缓存），读取失败回退内置地址。
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
-const HOST = 'https://alipa.mamnvbyiu5od.com/';
+export const MEDIA_SOURCE = {
+  name: '暮色',
+  version: '1.0.6',
+  versionCode: 106,
+  packageName: 'com.look.mbox20261204'
+};
+
+const DEFAULT_HOST = 'https://alipa.mamnvbyiu5od.com/';
+const HOST_CACHE_MS = 6 * 3600_000;
+const SPLASH_TIMEOUT_MS = 3500;
+const SPLASH_HOSTS = [
+  'http://38.46.10.6:6868/',
+  'http://168.76.70.26:6868/',
+  'http://202.95.22.200:6868/',
+  'http://198.44.248.101:6868/',
+  'http://122.10.20.249:6868/'
+];
+const BOX_SIGN_KEY = '1f2b2cd0f9503f960c2ad3f0194b4175';
+const BOX_RESP_KEY = Buffer.from('8992d27bceae2962', 'utf8');
+const BOX_RESP_IV = Buffer.from('62233532ac9029c6', 'utf8');
+
 const AES_KEY = Buffer.from('Vq234zBeSdGgYXzVTEfnnjjdmaTkk7A4', 'utf8');
 const IV_HEAD = '-p9B[~PnPs';
 const SUFFIX = 'JGDZMX';
 const SIGN_SALT = '&m}q%ea6:LDcmS?aK)CeF287bPvd99@E,9Up^';
+const UA = 'Dart/3.12 (dart:io)';
 
 function md5(str) {
   return crypto.createHash('md5').update(str, 'utf8').digest('hex');
@@ -30,7 +53,74 @@ function aesDecrypt(dataB64, suffix) {
   return Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]).toString('utf8');
 }
 
-async function call(path, data = {}, { timeout = 15000 } = {}) {
+function normalizeHost(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
+  return s.endsWith('/') ? s : `${s}/`;
+}
+
+async function fetchSplashHost(base) {
+  const root = normalizeHost(base);
+  const ts = Date.now();
+  const uuid = md5(`/box/api/splash${ts}${BOX_SIGN_KEY}`);
+  const res = await fetch(`${root}box/api/splash`, {
+    method: 'GET',
+    headers: {
+      time: String(ts),
+      uuid,
+      Accept: 'application/json',
+      'User-Agent': UA
+    },
+    signal: AbortSignal.timeout(SPLASH_TIMEOUT_MS)
+  });
+  if (!res.ok) throw new Error(`splash HTTP ${res.status}`);
+  let text = (await res.text()).trim();
+  if (text.startsWith('"')) {
+    try { text = JSON.parse(text); } catch {}
+  }
+  const encrypted = Buffer.from(String(text).replace(/[^A-Za-z0-9+/=]/g, ''), 'base64');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', BOX_RESP_KEY, BOX_RESP_IV);
+  const plain = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+  const json = JSON.parse(zlib.gunzipSync(plain).toString('utf8'));
+  if (json?.code !== 200) throw new Error(json?.msg || 'splash 返回异常');
+  const hit = (json?.data?.host || []).find((h) => h?.name === 'yhub');
+  const host = normalizeHost(hit?.host || '');
+  if (!host) throw new Error('splash 里没有 yhub 主机');
+  return host;
+}
+
+async function fetchYhubHost() {
+  const envSplash = normalizeHost(process.env.NEST_MEDIA_SPLASH_HOST || '');
+  const hosts = envSplash ? [envSplash] : [...new Set(SPLASH_HOSTS.map(normalizeHost).filter(Boolean))];
+  if (!hosts.length) return '';
+  try {
+    return await Promise.any(hosts.map((h) => fetchSplashHost(h)));
+  } catch {
+    return '';
+  }
+}
+
+const hostCache = { host: '', at: 0 };
+
+async function getYhubHost(force = false) {
+  if (process.env.NEST_MEDIA_HOST) return normalizeHost(process.env.NEST_MEDIA_HOST);
+  const now = Date.now();
+  if (!force && hostCache.host && now - hostCache.at < HOST_CACHE_MS) return hostCache.host;
+  const fresh = await fetchYhubHost();
+  if (fresh) {
+    if (fresh !== hostCache.host && hostCache.host) console.log(`[media] 片库源主机已更新: ${fresh}`);
+    hostCache.host = fresh;
+    hostCache.at = now;
+    return fresh;
+  }
+  const fallback = hostCache.host || DEFAULT_HOST;
+  hostCache.host = fallback;
+  hostCache.at = now;
+  return fallback;
+}
+
+async function requestOnce(host, path, data = {}, timeout = 15000) {
   const ts = Date.now();
   const payload = { ...data, timestamp: ts };
   payload.encode_sign = signOf(payload);
@@ -39,23 +129,32 @@ async function call(path, data = {}, { timeout = 15000 } = {}) {
   const timer = setTimeout(() => ctrl.abort(), timeout);
   let res;
   try {
-    res = await fetch(HOST + path, {
+    res = await fetch(host + path, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         suffix: SUFFIX,
-        'User-Agent': 'okhttp/4.12.0'
+        Accept: 'application/json',
+        'User-Agent': UA
       },
       body,
       signal: ctrl.signal
     });
   } catch (e) {
-    clearTimeout(timer);
     if (e?.name === 'AbortError') throw new Error('片库接口超时');
     throw new Error('片库接口连接失败');
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
-  if (!res.ok) throw new Error(`片库接口 HTTP ${res.status}`);
+  if (!res.ok) {
+    const msg =
+      res.status === 403
+        ? '片库接口 HTTP 403（片库源限制了当前网络，换网络或稍后再试）'
+        : `片库接口 HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
   const outer = await res.json().catch(() => null);
   if (!outer || typeof outer.data !== 'string' || !outer.suffix) throw new Error('片库接口返回异常');
   let json;
@@ -66,6 +165,20 @@ async function call(path, data = {}, { timeout = 15000 } = {}) {
   }
   if (json.code !== 0) throw new Error(json.msg || '片库接口返回错误');
   return json.data;
+}
+
+async function call(path, data = {}, { timeout = 15000 } = {}) {
+  const host = await getYhubHost();
+  try {
+    return await requestOnce(host, path, data, timeout);
+  } catch (e) {
+    // 只有可能是主机漂移时才刷新主机重试一次；403 若主机没变就不重复撞
+    if (e?.status === 403 || e?.status === 502 || e?.status === 503) {
+      const fresh = await getYhubHost(true);
+      if (fresh && fresh !== host) return await requestOnce(fresh, path, data, timeout);
+    }
+    throw e;
+  }
 }
 
 function slimVideo(v) {
